@@ -307,7 +307,7 @@ fn data_dir() -> PathBuf {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(display: (u32, u32)) -> Self {
         let mut app = Self {
             core: None,
             pending: HashMap::new(),
@@ -397,7 +397,7 @@ impl App {
             login_providers: Vec::new(),
             login_provider_index: 0,
             next_poll: None,
-            profile: settings::load(),
+            profile: settings::load(display),
             settings_index: 0,
             playtime: None,
             session_limit_secs: None,
