@@ -199,6 +199,13 @@ impl Sdl {
         }
         if cfg!(windows) {
             names.push("SDL2.dll".into());
+        } else if cfg!(target_os = "macos") {
+            names.extend([
+                "libSDL2-2.0.0.dylib".into(),
+                "libSDL2.dylib".into(),
+                "/opt/homebrew/lib/libSDL2-2.0.0.dylib".into(),
+                "/usr/local/lib/libSDL2-2.0.0.dylib".into(),
+            ]);
         } else {
             names.extend([
                 "libSDL2-2.0.so.0".into(),
@@ -287,12 +294,6 @@ impl Sdl {
         if unsafe { (self.desktop_display_mode)(0, &mut mode) } != 0 {
             return Err(format!("no display mode: {}", self.error()));
         }
-        unsafe {
-            (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_ES);
-            (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 3);
-            (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 0);
-            (self.gl_set_attribute)(GL_DOUBLEBUFFER, 1);
-        }
         let (width, height, flags) = match windowed {
             Some((width, height)) => (
                 width,
@@ -305,7 +306,20 @@ impl Sdl {
                 WINDOW_FULLSCREEN | WINDOW_OPENGL | WINDOW_SHOWN,
             ),
         };
-        let window = unsafe {
+        let mut use_desktop_gl = cfg!(target_os = "macos");
+        unsafe {
+            if use_desktop_gl {
+                (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 2);
+                (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 1);
+            } else {
+                (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_ES);
+                (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 3);
+                (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 0);
+            }
+            (self.gl_set_attribute)(GL_DOUBLEBUFFER, 1);
+        }
+        let mut window = unsafe {
             (self.create_window)(
                 title.as_ptr(),
                 WINDOWPOS_CENTERED,
@@ -315,11 +329,29 @@ impl Sdl {
                 flags,
             )
         };
+        if window.is_null() && !use_desktop_gl {
+            let es_error = self.error();
+            eprintln!("OpenGL ES window failed ({es_error}); trying OpenGL 2.1");
+            use_desktop_gl = true;
+            unsafe {
+                (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 2);
+                (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 1);
+                window = (self.create_window)(
+                    title.as_ptr(),
+                    WINDOWPOS_CENTERED,
+                    WINDOWPOS_CENTERED,
+                    width,
+                    height,
+                    flags,
+                );
+            }
+        }
         if window.is_null() {
             return Err(format!("SDL_CreateWindow failed: {}", self.error()));
         }
         let mut context = unsafe { (self.gl_create_context)(window) };
-        if context.is_null() {
+        if context.is_null() && !use_desktop_gl {
             let es3_error = self.error();
             eprintln!("OpenGL ES 3 context failed ({es3_error}); trying OpenGL ES 2");
             unsafe {
@@ -328,7 +360,7 @@ impl Sdl {
                 context = (self.gl_create_context)(window);
             }
         }
-        if context.is_null() {
+        if context.is_null() && !use_desktop_gl {
             let es_error = self.error();
             eprintln!("OpenGL ES 2 context failed ({es_error}); trying OpenGL 2.1");
             unsafe {
@@ -337,11 +369,11 @@ impl Sdl {
                 (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 1);
                 context = (self.gl_create_context)(window);
             }
-            if context.is_null() {
-                let error = self.error();
-                unsafe { (self.destroy_window)(window) };
-                return Err(format!("OpenGL context failed: {error}"));
-            }
+        }
+        if context.is_null() {
+            let error = self.error();
+            unsafe { (self.destroy_window)(window) };
+            return Err(format!("OpenGL context failed: {error}"));
         }
         unsafe {
             (self.gl_make_current)(window, context);
