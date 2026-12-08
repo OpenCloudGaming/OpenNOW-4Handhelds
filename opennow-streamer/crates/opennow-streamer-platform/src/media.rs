@@ -1226,6 +1226,28 @@ impl MediaSession {
             audio_device,
         } = config;
         let LinuxVideoPath::Hardware(decoder_preference) = linux_selection.path else {
+            let allow_openh264 = stream.codec == MediaVideoCodec::H264
+                && !stream.hdr
+                && stream.color_quality == crate::MediaColorQuality::EightBit420
+                && !linux_selection
+                    .fallback_reason
+                    .as_deref()
+                    .is_some_and(|reason| {
+                        reason.starts_with("No compatible embedded ")
+                            && !reason.starts_with("No compatible embedded auto ")
+                    });
+            if allow_openh264 {
+                if let Some(reason) = linux_selection.fallback_reason.as_deref() {
+                    eprintln!("stream: {reason}; falling back to bundled OpenH264");
+                }
+                return Self::spawn_embedded_openh264(
+                    output,
+                    feedback,
+                    host_commands,
+                    stream,
+                    frames,
+                );
+            }
             return Err(linux_selection.fallback_reason.unwrap_or_else(|| {
                 "Rockchip MPP is not available, and software H.264 decode is disabled".to_owned()
             }));

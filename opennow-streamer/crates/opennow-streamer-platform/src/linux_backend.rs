@@ -173,6 +173,9 @@ fn select_embedded_fallback(
     stream: crate::MediaStreamConfig,
     backends: &[VideoBackendCapability],
 ) -> LinuxVideoSelection {
+    if requested == "openh264" {
+        return select_embedded_openh264(stream);
+    }
     if matches!(requested, "software" | "ffmpeg") {
         return select_embedded_software(stream, backends);
     }
@@ -241,6 +244,25 @@ fn select_embedded_fallback(
             "No compatible embedded {requested} decoder supports the negotiated {} color profile. {mpp_reason}",
             stream.codec.label(),
         )),
+    }
+}
+
+fn select_embedded_openh264(stream: crate::MediaStreamConfig) -> LinuxVideoSelection {
+    let reason = if stream.codec != crate::MediaVideoCodec::H264 {
+        Some("The bundled OpenH264 decoder supports H.264 only.".to_owned())
+    } else if stream.hdr || stream.color_quality != crate::MediaColorQuality::EightBit420 {
+        Some(format!(
+            "Software decoding presents 8-bit 4:2:0 SDR only; the negotiated {} {} profile cannot be preserved",
+            stream.codec.label(),
+            stream.color_quality.protocol_name(),
+        ))
+    } else {
+        None
+    };
+    LinuxVideoSelection {
+        path: LinuxVideoPath::Software,
+        use_vulkan_output: false,
+        fallback_reason: reason,
     }
 }
 
@@ -897,6 +919,44 @@ mod tests {
                     .contains("No compatible embedded")
             );
         }
+    }
+
+    #[test]
+    fn explicit_openh264_request_accepts_h264_sdr_and_rejects_other_profiles() {
+        let ok = select_embedded_fallback("openh264", crate::MediaStreamConfig::default(), &[]);
+        assert_eq!(ok.path, LinuxVideoPath::Software);
+        assert!(!ok.use_vulkan_output);
+        assert!(ok.fallback_reason.is_none());
+
+        let h265 = select_embedded_fallback(
+            "openh264",
+            crate::MediaStreamConfig {
+                codec: crate::MediaVideoCodec::H265,
+                ..crate::MediaStreamConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(h265.path, LinuxVideoPath::Software);
+        assert!(
+            h265.fallback_reason
+                .unwrap()
+                .contains("H.264 only")
+        );
+
+        let hdr = select_embedded_fallback(
+            "openh264",
+            crate::MediaStreamConfig {
+                hdr: true,
+                ..crate::MediaStreamConfig::default()
+            },
+            &[],
+        );
+        assert_eq!(hdr.path, LinuxVideoPath::Software);
+        assert!(
+            hdr.fallback_reason
+                .unwrap()
+                .contains("8-bit 4:2:0 SDR only")
+        );
     }
 
     fn capability(name: &'static str, available: bool) -> BackendCapability {
