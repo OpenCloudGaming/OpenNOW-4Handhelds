@@ -134,11 +134,29 @@ pub struct Sdl {
     _library: Library,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+struct MappedButtons {
+    back: Option<u8>,
+    start: Option<u8>,
+    guide: Option<u8>,
+    leftstick: Option<u8>,
+    rightstick: Option<u8>,
+    /// Raw joystick buttons (0..64) bound to any SDL controller output.
+    bound_mask: u64,
+}
+
+impl MappedButtons {
+    fn is_bound(&self, button: u8) -> bool {
+        button < 64 && (self.bound_mask & (1u64 << button)) != 0
+    }
+}
+
 struct MappedPad {
     instance: i32,
-    /// Raw buttons the SDL mapping already reports as stick clicks.
-    /// `None` means that mapping string could not be read.
-    stick_clicks: Option<(Option<u8>, Option<u8>)>,
+    num_buttons: i32,
+    /// Parsed bindings from `SDL_GameControllerMapping`, or `None` if unavailable.
+    mapped: Option<MappedButtons>,
 }
 
 pub struct Window {
@@ -160,9 +178,8 @@ fn optional_symbol<T: Copy>(library: &Library, name: &str) -> Option<T> {
         .map(|symbol| *symbol)
 }
 
-fn parse_stick_clicks(mapping: &str) -> (Option<u8>, Option<u8>) {
-    let mut left = None;
-    let mut right = None;
+fn parse_mapped_buttons(mapping: &str) -> MappedButtons {
+    let mut parsed = MappedButtons::default();
     for part in mapping.split(',') {
         let Some((name, value)) = part.split_once(':') else {
             continue;
@@ -173,13 +190,33 @@ fn parse_stick_clicks(mapping: &str) -> (Option<u8>, Option<u8>) {
         else {
             continue;
         };
+        if button < 64 {
+            parsed.bound_mask |= 1u64 << button;
+        }
         match name {
-            "leftstick" => left = Some(button),
-            "rightstick" => right = Some(button),
+            "back" => parsed.back = Some(button),
+            "start" => parsed.start = Some(button),
+            "guide" => parsed.guide = Some(button),
+            "leftstick" => parsed.leftstick = Some(button),
+            "rightstick" => parsed.rightstick = Some(button),
             _ => {}
         }
     }
-    (left, right)
+    parsed
+}
+
+fn raw_button_should_forward(pad: &MappedPad, button: u8) -> bool {
+    if pad.num_buttons <= 16 || !matches!(button, 12..=16) {
+        return false;
+    }
+    match pad.mapped {
+        Some(mapped) => !mapped.is_bound(button),
+        None => true,
+    }
+}
+
+fn controller_button_should_drop(pad: &MappedPad, button: u8) -> bool {
+    matches!(button, 4 | 6) && pad.mapped.is_none() && pad.num_buttons > 16
 }
 
 fn text(pointer: *const c_char) -> String {
@@ -199,6 +236,13 @@ impl Sdl {
         }
         if cfg!(windows) {
             names.push("SDL2.dll".into());
+        } else if cfg!(target_os = "macos") {
+            names.extend([
+                "libSDL2-2.0.0.dylib".into(),
+                "libSDL2.dylib".into(),
+                "/opt/homebrew/lib/libSDL2-2.0.0.dylib".into(),
+                "/usr/local/lib/libSDL2-2.0.0.dylib".into(),
+            ]);
         } else {
             names.extend([
                 "libSDL2-2.0.so.0".into(),
@@ -287,12 +331,6 @@ impl Sdl {
         if unsafe { (self.desktop_display_mode)(0, &mut mode) } != 0 {
             return Err(format!("no display mode: {}", self.error()));
         }
-        unsafe {
-            (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_ES);
-            (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 3);
-            (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 0);
-            (self.gl_set_attribute)(GL_DOUBLEBUFFER, 1);
-        }
         let (width, height, flags) = match windowed {
             Some((width, height)) => (
                 width,
@@ -305,7 +343,20 @@ impl Sdl {
                 WINDOW_FULLSCREEN | WINDOW_OPENGL | WINDOW_SHOWN,
             ),
         };
-        let window = unsafe {
+        let mut use_desktop_gl = cfg!(target_os = "macos");
+        unsafe {
+            if use_desktop_gl {
+                (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 2);
+                (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 1);
+            } else {
+                (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_ES);
+                (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 3);
+                (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 0);
+            }
+            (self.gl_set_attribute)(GL_DOUBLEBUFFER, 1);
+        }
+        let mut window = unsafe {
             (self.create_window)(
                 title.as_ptr(),
                 WINDOWPOS_CENTERED,
@@ -315,11 +366,29 @@ impl Sdl {
                 flags,
             )
         };
+        if window.is_null() && !use_desktop_gl {
+            let es_error = self.error();
+            eprintln!("OpenGL ES window failed ({es_error}); trying OpenGL 2.1");
+            use_desktop_gl = true;
+            unsafe {
+                (self.gl_set_attribute)(GL_CONTEXT_PROFILE_MASK, GL_CONTEXT_PROFILE_COMPATIBILITY);
+                (self.gl_set_attribute)(GL_CONTEXT_MAJOR_VERSION, 2);
+                (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 1);
+                window = (self.create_window)(
+                    title.as_ptr(),
+                    WINDOWPOS_CENTERED,
+                    WINDOWPOS_CENTERED,
+                    width,
+                    height,
+                    flags,
+                );
+            }
+        }
         if window.is_null() {
             return Err(format!("SDL_CreateWindow failed: {}", self.error()));
         }
         let mut context = unsafe { (self.gl_create_context)(window) };
-        if context.is_null() {
+        if context.is_null() && !use_desktop_gl {
             let es3_error = self.error();
             eprintln!("OpenGL ES 3 context failed ({es3_error}); trying OpenGL ES 2");
             unsafe {
@@ -328,7 +397,7 @@ impl Sdl {
                 context = (self.gl_create_context)(window);
             }
         }
-        if context.is_null() {
+        if context.is_null() && !use_desktop_gl {
             let es_error = self.error();
             eprintln!("OpenGL ES 2 context failed ({es_error}); trying OpenGL 2.1");
             unsafe {
@@ -337,11 +406,11 @@ impl Sdl {
                 (self.gl_set_attribute)(GL_CONTEXT_MINOR_VERSION, 1);
                 context = (self.gl_create_context)(window);
             }
-            if context.is_null() {
-                let error = self.error();
-                unsafe { (self.destroy_window)(window) };
-                return Err(format!("OpenGL context failed: {error}"));
-            }
+        }
+        if context.is_null() {
+            let error = self.error();
+            unsafe { (self.destroy_window)(window) };
+            return Err(format!("OpenGL context failed: {error}"));
         }
         unsafe {
             (self.gl_make_current)(window, context);
@@ -467,18 +536,19 @@ impl Sdl {
                     let joystick = (self.game_controller_joystick)(controller);
                     let instance = (self.joystick_instance_id)(joystick);
                     let mapping = self.controller_mapping(controller);
-                    let stick_clicks = mapping.as_deref().map(parse_stick_clicks);
+                    let mapped = mapping.as_deref().map(parse_mapped_buttons);
                     let name = text((self.game_controller_name)(controller));
                     eprintln!(
                         "pad: {name} config {}",
                         mapping.as_deref().unwrap_or("none")
                     );
+                    let buttons = (self.joystick_num_buttons)(joystick);
                     self.mapped_pads.push(MappedPad {
                         instance,
-                        stick_clicks,
+                        num_buttons: buttons,
+                        mapped,
                     });
-                    let buttons = (self.joystick_num_buttons)(joystick);
-                    return (name, buttons > 16);
+                    return (name, buttons > 16 || mapped.is_some_and(|m| m.guide.is_some()));
                 }
             }
             let joystick = (self.joystick_open)(index);
@@ -496,26 +566,24 @@ impl Sdl {
         self.mapped_pads.iter().any(|pad| pad.instance == which)
     }
 
-    /// Face buttons and sticks already arrive through the controller API.
-    /// Select, Start, and FN stay raw. These boards click the sticks with
-    /// buttons 14 and 15. PortMaster's mapping already names those, so they
-    /// are left to the controller events. System SDL, used when PortMaster is
-    /// not installed, often names different buttons or none, so the raw clicks
-    /// are sent as well.
+    /// Face buttons, D-pad, and bound sticks already arrive through the controller API.
+    /// When a mapping could not be read on an RK3326-style 17+ button pad, Select,
+    /// Start, stick clicks, and FN stay on raw joystick buttons 12..=16. When an
+    /// SDL mapping is present, only unbound buttons among 12..=16 (such as R36S FN
+    /// on button 16) are forwarded raw so mapped pads keep Select/Start/sticks via
+    /// the controller API without double-pressing.
     fn forward_raw_button(&self, which: i32, button: u8) -> bool {
         let Some(pad) = self.mapped_pads.iter().find(|pad| pad.instance == which) else {
             return true;
         };
-        if matches!(button, 12 | 13 | 16) {
-            return true;
-        }
-        if !matches!(button, 14 | 15) {
+        raw_button_should_forward(pad, button)
+    }
+
+    fn drop_controller_button(&self, which: i32, button: u8) -> bool {
+        let Some(pad) = self.mapped_pads.iter().find(|pad| pad.instance == which) else {
             return false;
-        }
-        let Some((left, right)) = pad.stick_clicks else {
-            return true;
         };
-        left != Some(button) && right != Some(button)
+        controller_button_should_drop(pad, button)
     }
 
     fn controller_mapping(&self, controller: *mut c_void) -> Option<String> {
@@ -548,10 +616,11 @@ impl Sdl {
                 axis: event.bytes[12],
                 value: event.i16_at(16),
             },
-            // Select and Start stay on raw buttons 12 and 13. The PortMaster
-            // map also names them, and forwarding both presses each one twice.
+            // Only suppress controller Select/Start on RK3326-style 17+ button
+            // pads whose mapping string could not be inspected, where they arrive
+            // as raw joystick buttons 12 and 13 instead.
             EVENT_CONTROLLERBUTTONDOWN | EVENT_CONTROLLERBUTTONUP
-                if matches!(event.bytes[12], 4 | 6) =>
+                if self.drop_controller_button(which, event.bytes[12]) =>
             {
                 Event::Other
             }
@@ -592,14 +661,98 @@ impl Drop for Sdl {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_stick_clicks;
+    use super::{
+        MappedPad, controller_button_should_drop, parse_mapped_buttons, raw_button_should_forward,
+    };
 
     #[test]
-    fn stick_clicks_come_from_the_mapping_buttons() {
-        let mapping = "GO-Super Gamepad,a:b1,b:b0,leftstick:b10,rightstick:b11,dpup:h0.1,platform:Linux";
-        assert_eq!(parse_stick_clicks(mapping), (Some(10), Some(11)));
-        let handheld = "a:b0,b:b1,leftstick:b14,rightstick:b15,platform:Linux";
-        assert_eq!(parse_stick_clicks(handheld), (Some(14), Some(15)));
-        assert_eq!(parse_stick_clicks("a:b0,b:b1"), (None, None));
+    fn parses_mapped_buttons_and_bound_mask() {
+        let trimui = "0300a3845e0400008e02000014010000,TRIMUI Player1,a:b1,b:b0,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b3,y:b2,platform:Linux";
+        let parsed = parse_mapped_buttons(trimui);
+        assert_eq!(parsed.back, Some(6));
+        assert_eq!(parsed.start, Some(7));
+        assert_eq!(parsed.guide, Some(8));
+        assert_eq!(parsed.leftstick, Some(9));
+        assert_eq!(parsed.rightstick, Some(10));
+        assert!(parsed.is_bound(6));
+        assert!(parsed.is_bound(7));
+        assert!(parsed.is_bound(8));
+        assert!(!parsed.is_bound(12));
+    }
+
+    #[test]
+    fn trimui_keeps_controller_select_start_guide_without_raw_forwarding() {
+        let trimui = "0300a3845e0400008e02000014010000,TRIMUI Player1,a:b1,b:b0,back:b6,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,dpup:h0.1,guide:b8,leftshoulder:b4,leftstick:b9,lefttrigger:a2,leftx:a0,lefty:a1,rightshoulder:b5,rightstick:b10,righttrigger:a5,rightx:a3,righty:a4,start:b7,x:b3,y:b2,platform:Linux";
+        let pad = MappedPad {
+            instance: 0,
+            num_buttons: 11,
+            mapped: Some(parse_mapped_buttons(trimui)),
+        };
+        assert!(pad.mapped.is_some_and(|m| m.guide.is_some()));
+        for btn in [4, 5, 6] {
+            assert!(!controller_button_should_drop(&pad, btn));
+        }
+        for raw in [6, 7, 8, 12, 13, 14, 15, 16] {
+            assert!(!raw_button_should_forward(&pad, raw));
+        }
+    }
+
+    #[test]
+    fn r36s_portmaster_avoids_double_presses_and_keeps_fn_raw() {
+        let portmaster = "a:b0,b:b1,back:b12,start:b13,leftstick:b14,rightstick:b15,platform:Linux";
+        let pad = MappedPad {
+            instance: 0,
+            num_buttons: 17,
+            mapped: Some(parse_mapped_buttons(portmaster)),
+        };
+        assert!(!controller_button_should_drop(&pad, 4));
+        assert!(!controller_button_should_drop(&pad, 6));
+        for raw in 12..=15 {
+            assert!(!raw_button_should_forward(&pad, raw));
+        }
+        assert!(raw_button_should_forward(&pad, 16));
+    }
+
+    #[test]
+    fn r36s_system_sdl_keeps_raw_select_start_sticks_and_fn() {
+        let sys_sdl = "GO-Super Gamepad,a:b1,b:b0,leftstick:b10,rightstick:b11,dpup:h0.1,platform:Linux";
+        let pad = MappedPad {
+            instance: 0,
+            num_buttons: 17,
+            mapped: Some(parse_mapped_buttons(sys_sdl)),
+        };
+        for raw in 12..=16 {
+            assert!(raw_button_should_forward(&pad, raw));
+        }
+        assert!(!controller_button_should_drop(&pad, 4));
+        assert!(!controller_button_should_drop(&pad, 6));
+    }
+
+    #[test]
+    fn unmapped_17_button_pad_keeps_raw_fallback_and_drops_controller_select_start() {
+        let pad = MappedPad {
+            instance: 0,
+            num_buttons: 17,
+            mapped: None,
+        };
+        assert!(controller_button_should_drop(&pad, 4));
+        assert!(controller_button_should_drop(&pad, 6));
+        for raw in 12..=16 {
+            assert!(raw_button_should_forward(&pad, raw));
+        }
+    }
+
+    #[test]
+    fn pc_dualsense_drops_raw_dpad_buttons_and_keeps_controller_select_start() {
+        let dualsense = "a:b1,b:b2,back:b8,start:b9,dpup:b11,dpdown:b12,dpleft:b13,dpright:b14,leftstick:b10,rightstick:b11,platform:Linux";
+        let pad = MappedPad {
+            instance: 0,
+            num_buttons: 14,
+            mapped: Some(parse_mapped_buttons(dualsense)),
+        };
+        assert!(!raw_button_should_forward(&pad, 12));
+        assert!(!raw_button_should_forward(&pad, 13));
+        assert!(!controller_button_should_drop(&pad, 4));
+        assert!(!controller_button_should_drop(&pad, 6));
     }
 }

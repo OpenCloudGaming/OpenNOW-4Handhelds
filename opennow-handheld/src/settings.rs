@@ -34,15 +34,16 @@ pub struct Profile {
     pub xbox_layout: bool,
     /// On keeps a live session running with no controller or pointer input.
     pub anti_afk: bool,
+    display: (u32, u32),
 }
 
 impl Profile {
-    fn fallback() -> Self {
+    fn fallback_for_display(display: (u32, u32)) -> Self {
         Self {
             codec: "h264".into(),
             color_quality: "8bit_420".into(),
             resolution: String::new(),
-            aspect_ratio: "16:9".into(),
+            aspect_ratio: aspect_for_display(display),
             fps: 30,
             max_bitrate_mbps: 10.0,
             render_resolution: "native".into(),
@@ -50,6 +51,7 @@ impl Profile {
             vsync: false,
             xbox_layout: false,
             anti_afk: false,
+            display,
         }
     }
 
@@ -69,9 +71,18 @@ impl Profile {
         ]
     }
 
-    /// 640×480 and Native stay available. The account's GeForce NOW sizes are added between them.
+    /// 640×480, the detected display size, and Native stay available.
+    /// The account's GeForce NOW sizes are added between them.
     fn render_choices(&self) -> Vec<String> {
         let mut choices = vec!["640x480".to_owned()];
+        let display_size = format!("{}x{}", self.display.0, self.display.1);
+        if resolution_ok(&display_size)
+            && !choices
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&display_size))
+        {
+            choices.push(display_size);
+        }
         for size in &self.resolutions {
             if !choices
                 .iter()
@@ -185,18 +196,18 @@ impl Profile {
         {
             return;
         }
-        let Some(lowest) = self.resolutions.first().cloned() else {
+        let Some(chosen) = choose_default_resolution(&self.resolutions, self.display) else {
             return;
         };
         eprintln!(
-            "settings: resolution {} is not on this account, using {lowest}",
+            "settings: resolution {} is not on this account, using {chosen}",
             if self.resolution.is_empty() {
                 "unset"
             } else {
                 self.resolution.as_str()
             }
         );
-        self.resolution = lowest;
+        self.resolution = chosen;
         self.aspect_ratio = aspect_for(&self.resolution);
         self.save();
     }
@@ -210,25 +221,55 @@ impl Profile {
     }
 }
 
-pub fn load() -> Profile {
+pub fn load(display: (u32, u32)) -> Profile {
     let path = config_path();
-    let fallback = Profile::fallback();
+    let fallback = Profile::fallback_for_display(display);
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(_) => return fallback,
     };
-    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+    let Some((profile, should_save)) = load_from_str(&text, display) else {
         eprintln!(
             "settings: {} is not JSON, using the defaults",
             path.display()
         );
         return fallback;
     };
+    eprintln!(
+        "settings: {} · {} at {} fps, {} Mbps, render {}, vsync {}, {}, anti-afk {}",
+        profile.resolution,
+        profile.codec,
+        profile.fps,
+        bitrate_text(profile.max_bitrate_mbps),
+        if profile.render_resolution.eq_ignore_ascii_case("native") {
+            "native".to_owned()
+        } else {
+            profile.render_resolution.clone()
+        },
+        if profile.vsync { "on" } else { "off" },
+        if profile.xbox_layout {
+            "xbox layout"
+        } else {
+            "nintendo layout"
+        },
+        if profile.anti_afk { "on" } else { "off" }
+    );
+    if should_save {
+        profile.save();
+    }
+    profile
+}
+
+fn load_from_str(text: &str, display: (u32, u32)) -> Option<(Profile, bool)> {
+    let fallback = Profile::fallback_for_display(display);
+    let value = serde_json::from_str::<Value>(text).ok()?;
     let mut profile = Profile {
         codec: text_or(&value, "codec", &fallback.codec),
         color_quality: text_or(&value, "colorQuality", &fallback.color_quality),
         resolution: text_or(&value, "resolution", &fallback.resolution),
-        aspect_ratio: text_or(&value, "aspectRatio", &fallback.aspect_ratio),
+        // Left empty when missing so it is derived below from the saved
+        // resolution first, and from the display only when none is valid.
+        aspect_ratio: text_or(&value, "aspectRatio", ""),
         fps: value
             .get("fps")
             .and_then(|item| {
@@ -257,6 +298,7 @@ pub fn load() -> Profile {
             .get("antiAfk")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        display,
     };
     if !resolution_ok(&profile.resolution) {
         profile.resolution.clear();
@@ -265,31 +307,15 @@ pub fn load() -> Profile {
         profile.aspect_ratio.as_str(),
         "16:9" | "16:10" | "21:9" | "32:9" | "4:3"
     ) {
-        profile.aspect_ratio = aspect_for(&profile.resolution);
+        profile.aspect_ratio = if profile.resolution.is_empty() {
+            aspect_for_display(display)
+        } else {
+            aspect_for(&profile.resolution)
+        };
     }
     if !render_ok(&profile.render_resolution) {
         profile.render_resolution = fallback.render_resolution.clone();
     }
-    profile.vsync = true;
-    eprintln!(
-        "settings: {} · {} at {} fps, {} Mbps, render {}, vsync {}, {}, anti-afk {}",
-        profile.resolution,
-        profile.codec,
-        profile.fps,
-        bitrate_text(profile.max_bitrate_mbps),
-        if profile.render_resolution.eq_ignore_ascii_case("native") {
-            "native".to_owned()
-        } else {
-            profile.render_resolution.clone()
-        },
-        if profile.vsync { "on" } else { "off" },
-        if profile.xbox_layout {
-            "xbox layout"
-        } else {
-            "nintendo layout"
-        },
-        if profile.anti_afk { "on" } else { "off" }
-    );
     let replaced_render = profile.render_resolution.eq_ignore_ascii_case("640x480");
     if replaced_render {
         profile.render_resolution = "native".into();
@@ -298,10 +324,7 @@ pub fn load() -> Profile {
         || value.get("vsync").is_none()
         || value.get("xboxLayout").is_none()
         || value.get("antiAfk").is_none();
-    if missing_local || replaced_render {
-        profile.save();
-    }
-    profile
+    Some((profile, missing_local || replaced_render))
 }
 
 #[derive(Clone, Copy)]
@@ -583,10 +606,10 @@ fn render_ok(value: &str) -> bool {
     value.eq_ignore_ascii_case("native") || resolution_ok(value)
 }
 
-fn aspect_for(resolution: &str) -> String {
-    let Some((width, height)) = dimensions(resolution) else {
+fn aspect_for_dimensions(width: u32, height: u32) -> String {
+    if width == 0 || height == 0 {
         return "16:9".into();
-    };
+    }
     let ratio = width as f32 / height as f32;
     let choices = [
         (4.0 / 3.0, "4:3"),
@@ -599,6 +622,45 @@ fn aspect_for(resolution: &str) -> String {
         .find(|(expected, _)| (ratio - expected).abs() < 0.04)
         .map(|(_, label)| label.to_owned())
         .unwrap_or_else(|| "16:9".into())
+}
+
+fn aspect_for_display(display: (u32, u32)) -> String {
+    aspect_for_dimensions(display.0, display.1)
+}
+
+fn aspect_for(resolution: &str) -> String {
+    let Some((width, height)) = dimensions(resolution) else {
+        return "16:9".into();
+    };
+    aspect_for_dimensions(width, height)
+}
+
+fn choose_default_resolution(resolutions: &[String], display: (u32, u32)) -> Option<String> {
+    let (display_w, display_h) = display;
+    if display_w >= 640 && display_h >= 480 {
+        let exact = format!("{display_w}x{display_h}");
+        if let Some(found) = resolutions
+            .iter()
+            .find(|item| item.eq_ignore_ascii_case(&exact))
+        {
+            return Some(found.clone());
+        }
+        let target_aspect = aspect_for_display(display);
+        let aspect_matched: Vec<&String> = resolutions
+            .iter()
+            .filter(|item| aspect_for(item) == target_aspect)
+            .collect();
+        if let Some(found) = aspect_matched.iter().find(|item| {
+            dimensions(item)
+                .is_some_and(|(width, height)| width >= display_w && height >= display_h)
+        }) {
+            return Some((*found).clone());
+        }
+        if let Some(found) = aspect_matched.last() {
+            return Some((*found).clone());
+        }
+    }
+    resolutions.first().cloned()
 }
 
 fn dimensions(value: &str) -> Option<(u32, u32)> {
@@ -623,5 +685,108 @@ fn step_index(len: usize, current: Option<usize>, delta: i32) -> usize {
         Some(index) => (index as i32 + delta).rem_euclid(len as i32) as usize,
         None if delta < 0 => len - 1,
         None => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn choose(resolutions: &[&str], display: (u32, u32)) -> (String, String) {
+        let list: Vec<String> = resolutions.iter().map(|s| (*s).to_owned()).collect();
+        let chosen = choose_default_resolution(&list, display).expect("resolution");
+        let aspect = aspect_for(&chosen);
+        (chosen, aspect)
+    }
+
+    #[test]
+    fn r36s_4_3_display_keeps_4_3_default() {
+        let list = ["1024x768", "1280x720", "1600x1200", "1920x1080"];
+        assert_eq!(
+            choose(&list, (640, 480)),
+            ("1024x768".into(), "4:3".into())
+        );
+    }
+
+    #[test]
+    fn trimui_16_9_display_prefers_exact_720p() {
+        let list = ["1024x768", "1280x720", "1600x1200", "1920x1080"];
+        assert_eq!(
+            choose(&list, (1280, 720)),
+            ("1280x720".into(), "16:9".into())
+        );
+    }
+
+    #[test]
+    fn widescreen_without_720p_picks_aspect_matched_resolution() {
+        let list = ["1024x768", "1600x1200", "1920x1080"];
+        assert_eq!(
+            choose(&list, (1280, 720)),
+            ("1920x1080".into(), "16:9".into())
+        );
+    }
+
+    #[test]
+    fn display_16_10_prefers_16_10_resolution() {
+        let list = ["1024x768", "1280x720", "1280x800", "1920x1200"];
+        assert_eq!(
+            choose(&list, (1280, 800)),
+            ("1280x800".into(), "16:10".into())
+        );
+    }
+
+    #[test]
+    fn render_choices_include_640x480_display_and_entitled_without_dups() {
+        let mut profile = Profile::fallback_for_display((1280, 720));
+        profile.resolutions = vec![
+            "1024x768".into(),
+            "1280x720".into(),
+            "1920x1080".into(),
+        ];
+        assert_eq!(
+            profile.render_choices(),
+            vec![
+                "640x480".to_owned(),
+                "1280x720".to_owned(),
+                "1024x768".to_owned(),
+                "1920x1080".to_owned(),
+                "native".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn load_from_str_preserves_vsync_setting() {
+        let off = r#"{"resolution":"1280x720","aspectRatio":"16:9","renderResolution":"native","vsync":false,"xboxLayout":false,"antiAfk":false}"#;
+        let (profile_off, needs_save_off) = load_from_str(off, (1280, 720)).expect("valid json");
+        assert!(!profile_off.vsync);
+        assert!(!needs_save_off);
+
+        let on = r#"{"resolution":"1280x720","aspectRatio":"16:9","renderResolution":"native","vsync":true,"xboxLayout":false,"antiAfk":false}"#;
+        let (profile_on, needs_save_on) = load_from_str(on, (1280, 720)).expect("valid json");
+        assert!(profile_on.vsync);
+        assert!(!needs_save_on);
+    }
+
+    #[test]
+    fn load_from_str_derives_missing_aspect_from_saved_resolution() {
+        let (profile, _) =
+            load_from_str(r#"{"resolution":"1280x720"}"#, (640, 480)).expect("valid json");
+        assert_eq!(profile.aspect_ratio, "16:9");
+
+        let (profile, _) =
+            load_from_str(r#"{"resolution":"1280x720","aspectRatio":""}"#, (640, 480))
+                .expect("valid json");
+        assert_eq!(profile.aspect_ratio, "16:9");
+
+        let (profile, _) = load_from_str(r#"{}"#, (640, 480)).expect("valid json");
+        assert_eq!(profile.aspect_ratio, "4:3");
+
+        let (profile, _) = load_from_str(
+            r#"{"resolution":"1280x720","aspectRatio":"16:10"}"#,
+            (640, 480),
+        )
+        .expect("valid json");
+        assert_eq!(profile.aspect_ratio, "16:10");
     }
 }
