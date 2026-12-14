@@ -149,10 +149,30 @@ fn library_path() -> std::path::PathBuf {
     executable_dir().join(name)
 }
 
+fn load_streamer_library(path: &std::path::Path) -> Result<Library, libloading::Error> {
+    #[cfg(target_os = "linux")]
+    {
+        // RTLD_GLOBAL exposes `SemTimedWait` from libopennow_streamer_ffi.so so
+        // Allwinner `libcedarc`/`libsbm.so` resolves it when dlopen'd later.
+        let unix_lib = unsafe {
+            libloading::os::unix::Library::open(
+                Some(path),
+                libc::RTLD_LAZY | libc::RTLD_GLOBAL,
+            )
+        }?;
+        Ok(Library::from(unix_lib))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe { Library::new(path) }
+    }
+}
+
 impl NativeStream {
     pub fn open() -> Result<Self, String> {
         let path = library_path();
-        let library = unsafe { Library::new(&path) }.map_err(|error| format!("Could not load {}: {error}", path.display()))?;
+        let library = load_streamer_library(&path)
+            .map_err(|error| format!("Could not load {}: {error}", path.display()))?;
         if let Some(resolver) = crate::sdl::gl_resolver() {
             let set_gl_proc = unsafe {
                 library

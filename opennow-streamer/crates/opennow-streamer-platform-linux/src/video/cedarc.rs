@@ -6,8 +6,10 @@
 //! DMA-BUFs for `frame_producer::gles` whenever `nBufFd` (or `get_fd_by_vir`)
 //! provides a valid file descriptor, with CPU plane copy as fallback.
 
-use std::ffi::c_char;
+use std::ffi::{CString, c_char, c_void};
 use std::fs::OpenOptions;
+use std::path::Path;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Once, OnceLock};
 
 use libloading::os::unix::Library as UnixLibrary;
@@ -207,8 +209,25 @@ impl CedarLibrary {
 
         static PLUGIN_INIT: Once = Once::new();
         PLUGIN_INIT.call_once(|| {
-            if let Some(add_plugin) = add_vd_plugin {
-                unsafe { add_plugin() };
+            let mut loaded_single = false;
+            if let Some(add_single) = add_vd_plugin_single {
+                for base in ["libawh264.so", "libawh265.so"] {
+                    for dir in ["/usr/lib", "/usr/lib64", "/usr/trimui/lib"] {
+                        let full = format!("{dir}/{base}");
+                        if Path::new(&full).exists() {
+                            if let Ok(c_path) = CString::new(full) {
+                                unsafe { add_single(c_path.as_ptr().cast_mut()) };
+                                loaded_single = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if !loaded_single {
+                if let Some(add_plugin) = add_vd_plugin {
+                    unsafe { add_plugin() };
+                }
             }
         });
 
@@ -277,6 +296,121 @@ pub(crate) fn probe_cedarc(codec: VideoCodec) -> std::result::Result<String, Str
     ))
 }
 
+static ACTIVE_DECODERS: AtomicUsize = AtomicUsize::new(0);
+static SUBMIT_SEQ: AtomicU32 = AtomicU32::new(0);
+
+fn wake_sbm() {
+    SUBMIT_SEQ.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        libc::syscall(
+            libc::SYS_futex,
+            (&raw const SUBMIT_SEQ).cast::<c_void>(),
+            libc::FUTEX_WAKE | libc::FUTEX_PRIVATE_FLAG,
+            i32::MAX,
+            std::ptr::null::<libc::timespec>(),
+            std::ptr::null::<c_void>(),
+            0,
+        );
+    }
+}
+
+fn sem_wait_eintr(sem: *mut libc::sem_t) -> i32 {
+    loop {
+        if unsafe { libc::sem_wait(sem) } == 0 {
+            return 0;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return -1;
+        }
+    }
+}
+
+fn sem_timedwait_ms(sem: *mut libc::sem_t, time_ms: i64) -> i32 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &mut ts) } != 0 {
+        return -1;
+    }
+    let add_sec = time_ms / 1000;
+    let add_nsec = (time_ms % 1000) * 1_000_000;
+    let total_nsec = ts.tv_nsec as i64 + add_nsec;
+    ts.tv_sec += (add_sec + total_nsec / 1_000_000_000) as libc::time_t;
+    ts.tv_nsec = (total_nsec % 1_000_000_000) as libc::c_long;
+    loop {
+        if unsafe { libc::sem_timedwait(sem, &ts) } == 0 {
+            return 0;
+        }
+        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+            return -1;
+        }
+    }
+}
+
+/// Replaces CedarC's 20 ms `SemTimedWait` poll in `libsbm.so` with an
+/// immediate futex wake on `SubmitVideoStreamData` when a `CedarDecoder` is active.
+///
+/// # Safety
+///
+/// `sem` must be either null or a valid `sem_t*` passed by `libcedarc`.
+pub unsafe fn cedarc_sem_timed_wait(sem: *mut c_void, time_ms: i64) -> i32 {
+    if sem.is_null() {
+        return -1;
+    }
+    let sem_ptr = sem.cast::<libc::sem_t>();
+    if ACTIVE_DECODERS.load(Ordering::Acquire) == 0 {
+        if time_ms == -1 {
+            return sem_wait_eintr(sem_ptr);
+        }
+        if time_ms <= 0 {
+            return if unsafe { libc::sem_trywait(sem_ptr) } == 0 {
+                0
+            } else {
+                -1
+            };
+        }
+        return sem_timedwait_ms(sem_ptr, time_ms);
+    }
+
+    if unsafe { libc::sem_trywait(sem_ptr) } == 0 {
+        return 0;
+    }
+    if std::io::Error::last_os_error().raw_os_error() != Some(libc::EAGAIN)
+        || time_ms < -1
+        || time_ms == 0
+    {
+        return -1;
+    }
+    if time_ms == -1 {
+        return sem_wait_eintr(sem_ptr);
+    }
+    if time_ms <= 50 {
+        let seq = SUBMIT_SEQ.load(Ordering::SeqCst);
+        let rel_ts = libc::timespec {
+            tv_sec: (time_ms / 1000) as libc::time_t,
+            tv_nsec: ((time_ms % 1000) * 1_000_000) as libc::c_long,
+        };
+        unsafe {
+            libc::syscall(
+                libc::SYS_futex,
+                (&raw const SUBMIT_SEQ).cast::<c_void>(),
+                libc::FUTEX_WAIT | libc::FUTEX_PRIVATE_FLAG,
+                seq,
+                &raw const rel_ts,
+                std::ptr::null::<c_void>(),
+                0,
+            );
+        }
+        return if unsafe { libc::sem_trywait(sem_ptr) } == 0 {
+            0
+        } else {
+            -1
+        };
+    }
+    sem_timedwait_ms(sem_ptr, time_ms)
+}
+
 struct CedarDecoderHandle {
     lib: Arc<CedarLibrary>,
     decoder: *mut CedarVideoDecoder,
@@ -294,6 +428,7 @@ impl Drop for CedarDecoderHandle {
         if !self.decoder.is_null() {
             unsafe { (self.lib.destroy_video_decoder)(self.decoder) };
             self.decoder = std::ptr::null_mut();
+            ACTIVE_DECODERS.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -384,7 +519,11 @@ impl CedarDecoder {
             b_disp_error_frame: 1,
             n_vbv_buffer_size: 4 * 1024 * 1024,
             n_frame_buffer_num: 4,
-            n_display_holding_frame_buffer_num: 2,
+            n_de_interlace_holding_frame_buffer_num: 0,
+            n_display_holding_frame_buffer_num: 0,
+            n_decode_smooth_frame_buffer_num: 0,
+            e_ctl_iptv_mode: 2,
+            common_config_flag: 1,
             n_align_stride: 16,
             ..Default::default()
         };
@@ -398,6 +537,7 @@ impl CedarDecoder {
                 format!("InitializeVideoDecoder failed ({init_ret})"),
             ));
         }
+        ACTIVE_DECODERS.fetch_add(1, Ordering::AcqRel);
 
         let memops = if !vconfig.memops.is_null() {
             Some(vconfig.memops)
@@ -509,6 +649,7 @@ impl CedarDecoder {
                 format!("SubmitVideoStreamData failed ({sub_ret})"),
             ));
         }
+        wake_sbm();
         Ok(true)
     }
 
@@ -576,25 +717,19 @@ impl CedarDecoder {
         latest
     }
 
-    fn drive_decoder(&mut self, pts_us: i64) -> Result<Option<ReleasedCedarPicture>> {
+    fn drive_decoder(&mut self, pts_us: i64, wait_for_sbm: bool) -> Result<Option<ReleasedCedarPicture>> {
         let mut latest = None;
-        for _ in 0..16 {
+        let mut empty_waits = 0u32;
+        for _ in 0..32 {
             let ret = unsafe {
                 (self.handle.lib.decode_video_stream)(self.handle.decoder, 0, 0, 0, pts_us)
             };
             match ret {
                 VDECODE_RESULT_OK
                 | VDECODE_RESULT_FRAME_DECODED
-                | VDECODE_RESULT_KEYFRAME_DECODED => {
-                    self.consecutive_decode_errors = 0;
-                    if let Some(pic) = self.drain_ready_pictures() {
-                        latest = Some(pic);
-                    }
-                    if ret == VDECODE_RESULT_OK {
-                        break;
-                    }
-                }
-                VDECODE_RESULT_CONTINUE | VDECODE_RESULT_RESOLUTION_CHANGE => {
+                | VDECODE_RESULT_KEYFRAME_DECODED
+                | VDECODE_RESULT_CONTINUE
+                | VDECODE_RESULT_RESOLUTION_CHANGE => {
                     self.consecutive_decode_errors = 0;
                     if let Some(pic) = self.drain_ready_pictures() {
                         latest = Some(pic);
@@ -610,6 +745,11 @@ impl CedarDecoder {
                 VDECODE_RESULT_NO_BITSTREAM => {
                     if let Some(pic) = self.drain_ready_pictures() {
                         latest = Some(pic);
+                    }
+                    if wait_for_sbm && latest.is_none() && empty_waits < 4 {
+                        empty_waits += 1;
+                        std::thread::sleep(std::time::Duration::from_micros(300));
+                        continue;
                     }
                     break;
                 }
@@ -718,7 +858,7 @@ impl VideoDecoder for CedarDecoder {
             if accepted {
                 break;
             }
-            if let Some(pic) = self.drive_decoder(pts_us)? {
+            if let Some(pic) = self.drive_decoder(pts_us, false)? {
                 latest = Some(pic);
             }
             if attempt + 1 < 32 {
@@ -737,7 +877,7 @@ impl VideoDecoder for CedarDecoder {
             });
         }
 
-        if let Some(pic) = self.drive_decoder(pts_us)? {
+        if let Some(pic) = self.drive_decoder(pts_us, true)? {
             latest = Some(pic);
         }
         let format = self.format;
@@ -748,7 +888,7 @@ impl VideoDecoder for CedarDecoder {
     }
 
     fn poll(&mut self) -> Result<Vec<DecodedVideoFrame>> {
-        let latest = self.drive_decoder(0)?;
+        let latest = self.drive_decoder(0, false)?;
         let format = self.format;
         Ok(latest
             .and_then(|pic| Self::present(format, pic))

@@ -44,8 +44,8 @@ pub use microphone::{
 #[cfg(target_os = "linux")]
 pub use opennow_streamer_platform_linux::{
     LinuxGpuFrame, LinuxGpuFrameProducer, SharedVulkanDevice, arm_display_scanout,
-    display_scanout_failed, display_scanout_sequence, present_display_plane, set_gl_proc,
-    set_display_scanout_suspended,
+    cedarc_sem_timed_wait, display_scanout_failed, display_scanout_sequence,
+    present_display_plane, set_display_scanout_suspended, set_gl_proc,
 };
 #[cfg(not(target_os = "linux"))]
 pub enum SharedVulkanDevice {}

@@ -35,6 +35,7 @@ pub fn vaapi_color_support(codec: VideoCodec) -> VaapiColorSupport {
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) use ffmpeg::{FfmpegDecoder, FfmpegMode};
+pub use cedarc::cedarc_sem_timed_wait;
 pub(crate) use cedarc::probe_cedarc;
 pub(crate) use mpp::probe_mpp;
 pub(crate) use v4l2::probe_v4l2_devices;
