@@ -2826,7 +2826,7 @@ impl H264Decoder {
         let Some(yuv) = yuv else {
             return Ok(None);
         };
-        rgba_from_yuv(&yuv, timestamp_us).map(Some)
+        rgba_from_yuv(&yuv, self.parameter_sets.color_signal(), timestamp_us).map(Some)
     }
 
     fn reset(&mut self) -> Result<(), String> {
@@ -3320,8 +3320,10 @@ fn run_embedded_linux_audio(shared: Arc<SharedPipeline>) {
 #[cfg(target_os = "linux")]
 fn rgba_from_yuv(
     yuv: &impl YUVSource,
+    color: crate::h264::H264ColorSignal,
     timestamp_us: u64,
 ) -> Result<opennow_streamer_platform_linux::DecodedVideoFrame, String> {
+    let coefficients = YuvToRgb::new(color);
     let (width, height) = yuv.dimensions();
     if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 {
         return Err(format!("H.264 frame {width}x{height} cannot be shown"));
@@ -3344,7 +3346,7 @@ fn rgba_from_yuv(
     };
     if workers == 1 {
         write_rgba_rows(
-            y_plane, u_plane, v_plane, width, height, out_width, out_height, y_stride, u_stride, v_stride, 0, out_height, &mut rgba,
+            y_plane, u_plane, v_plane, width, height, out_width, out_height, y_stride, u_stride, v_stride, 0, out_height, &coefficients, &mut rgba,
         );
     } else {
         let rows_per_worker = out_height.div_ceil(workers);
@@ -3358,7 +3360,7 @@ fn rgba_from_yuv(
                 rest = tail;
                 scope.spawn(move || {
                     write_rgba_rows(
-                        y_plane, u_plane, v_plane, width, height, out_width, out_height, y_stride, u_stride, v_stride, start, end, chunk,
+                        y_plane, u_plane, v_plane, width, height, out_width, out_height, y_stride, u_stride, v_stride, start, end, &coefficients, chunk,
                     );
                 });
                 start = end;
@@ -3367,12 +3369,13 @@ fn rgba_from_yuv(
     }
     let width = out_width;
     let height = out_height;
+    // The RGBA output is full range. The matrix records which one converted it.
     let format = opennow_streamer_platform_linux::StreamFormat {
         width: width as u32,
         height: height as u32,
         pixel_format: opennow_streamer_platform_linux::PixelFormat::Rgba8,
         color_range: opennow_streamer_platform_linux::ColorRange::Full,
-        color_matrix: opennow_streamer_platform_linux::ColorMatrix::Bt601,
+        color_matrix: coefficients.matrix,
         chroma_location: opennow_streamer_platform_linux::ChromaLocation::Center,
         color_transfer: opennow_streamer_platform_linux::ColorTransfer::Sdr,
         color_primaries: opennow_streamer_platform_linux::ColorPrimaries::Bt709,
@@ -3408,7 +3411,65 @@ fn fit_panel(width: usize, height: usize) -> (usize, usize) {
     }
 }
 
-/// Integer BT.601 full-range conversion of the decoded frame.
+/// 16.16 fixed-point YUV to full-range RGB coefficients for one range and matrix.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct YuvToRgb {
+    matrix: opennow_streamer_platform_linux::ColorMatrix,
+    y_offset: i32,
+    y_scale: i32,
+    r_v: i32,
+    g_u: i32,
+    g_v: i32,
+    b_u: i32,
+}
+
+#[cfg(target_os = "linux")]
+impl YuvToRgb {
+    /// Uses the signaled matrix, or BT.709 (the GeForce NOW SDR matrix) when none is signaled.
+    fn new(color: crate::h264::H264ColorSignal) -> Self {
+        use crate::h264::H264ColorMatrix;
+        use opennow_streamer_platform_linux::ColorMatrix;
+
+        let (matrix, kr, kb) = match color.matrix.unwrap_or(H264ColorMatrix::Bt709) {
+            H264ColorMatrix::Bt601 => (ColorMatrix::Bt601, 0.299, 0.114),
+            H264ColorMatrix::Bt709 => (ColorMatrix::Bt709, 0.2126, 0.0722),
+            H264ColorMatrix::Bt2020 => (ColorMatrix::Bt2020, 0.2627, 0.0593),
+        };
+        let (y_offset, y_scale, c_scale) = if color.full_range {
+            (0, 1.0, 1.0)
+        } else {
+            (16, 255.0 / 219.0, 255.0 / 224.0)
+        };
+        let kg = 1.0 - kr - kb;
+        let fixed = |value: f64| (value * 65536.0).round() as i32;
+        Self {
+            matrix,
+            y_offset,
+            y_scale: fixed(y_scale),
+            r_v: fixed(2.0 * (1.0 - kr) * c_scale),
+            g_u: fixed(2.0 * (1.0 - kb) * kb / kg * c_scale),
+            g_v: fixed(2.0 * (1.0 - kr) * kr / kg * c_scale),
+            b_u: fixed(2.0 * (1.0 - kb) * c_scale),
+        }
+    }
+
+    #[inline]
+    fn rgb(&self, y: u8, u: u8, v: u8) -> [u8; 3] {
+        const ROUND: i32 = 1 << 15;
+        let y = (i32::from(y) - self.y_offset) * self.y_scale + ROUND;
+        let u = i32::from(u) - 128;
+        let v = i32::from(v) - 128;
+        let channel = |value: i32| (value >> 16).clamp(0, 255) as u8;
+        [
+            channel(y + self.r_v * v),
+            channel(y - self.g_u * u - self.g_v * v),
+            channel(y + self.b_u * u),
+        ]
+    }
+}
+
+/// Integer conversion of the decoded frame to full-range RGBA.
 #[cfg(target_os = "linux")]
 fn write_rgba_rows(
     y_plane: &[u8],
@@ -3423,6 +3484,7 @@ fn write_rgba_rows(
     v_stride: usize,
     start: usize,
     end: usize,
+    coefficients: &YuvToRgb,
     target: &mut [u8],
 ) {
     for row in start..end {
@@ -3430,12 +3492,11 @@ fn write_rgba_rows(
         let chroma_row = src_y / 2;
         for col in 0..dst_width {
             let src_x = col * src_width / dst_width;
-            let y = i32::from(y_plane[src_y * y_stride + src_x]);
-            let u = i32::from(u_plane[chroma_row * u_stride + src_x / 2]) - 128;
-            let v = i32::from(v_plane[chroma_row * v_stride + src_x / 2]) - 128;
-            let r = (y + ((1436 * v) >> 10)).clamp(0, 255) as u8;
-            let g = (y - ((352 * u) >> 10) - ((731 * v) >> 10)).clamp(0, 255) as u8;
-            let b = (y + ((1815 * u) >> 10)).clamp(0, 255) as u8;
+            let [r, g, b] = coefficients.rgb(
+                y_plane[src_y * y_stride + src_x],
+                u_plane[chroma_row * u_stride + src_x / 2],
+                v_plane[chroma_row * v_stride + src_x / 2],
+            );
             let index = ((row - start) * dst_width + col) * 4;
             target[index] = r;
             target[index + 1] = g;
@@ -4728,6 +4789,32 @@ fn mark_macos_video_desynced(shared: &SharedPipeline, mid: &str, reason: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn openh264_rgba_conversion_follows_signaled_range_and_matrix() {
+        use crate::h264::{H264ColorMatrix, H264ColorSignal};
+        use opennow_streamer_platform_linux::ColorMatrix;
+
+        let limited_709 = YuvToRgb::new(H264ColorSignal::default());
+        assert_eq!(limited_709.matrix, ColorMatrix::Bt709);
+        assert_eq!(limited_709.rgb(16, 128, 128), [0, 0, 0]);
+        assert_eq!(limited_709.rgb(235, 128, 128), [255, 255, 255]);
+        // BT.709 limited-range pure red.
+        let [r, g, b] = limited_709.rgb(63, 102, 240);
+        assert!(r >= 253 && g <= 2 && b <= 2, "{r} {g} {b}");
+
+        let full_601 = YuvToRgb::new(H264ColorSignal {
+            full_range: true,
+            matrix: Some(H264ColorMatrix::Bt601),
+        });
+        assert_eq!(full_601.matrix, ColorMatrix::Bt601);
+        assert_eq!(full_601.rgb(0, 128, 128), [0, 0, 0]);
+        assert_eq!(full_601.rgb(255, 128, 128), [255, 255, 255]);
+        // BT.601 full-range pure red.
+        let [r, g, b] = full_601.rgb(76, 85, 255);
+        assert!(r >= 253 && g <= 2 && b <= 2, "{r} {g} {b}");
+    }
+
     use super::*;
 
     #[cfg(target_os = "macos")]
