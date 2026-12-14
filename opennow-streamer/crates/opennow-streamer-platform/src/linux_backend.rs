@@ -186,12 +186,13 @@ fn select_embedded_fallback(
             "8bit_420"
         };
         for (name, preference) in [
+            ("cedarc", DecoderPreference::CedarCOnly),
             ("mpp", DecoderPreference::MppOnly),
             ("cuda", DecoderPreference::CudaOnly),
             ("vaapi", DecoderPreference::VaApiOnly),
             ("v4l2", DecoderPreference::V4l2Only),
         ] {
-            if (name == "v4l2" || name == "mpp") && stream.hdr {
+            if matches!(name, "v4l2" | "mpp" | "cedarc") && stream.hdr {
                 continue;
             }
             if stream.color_quality.bit_depth() == 10 && name != "vaapi" {
@@ -201,6 +202,7 @@ fn select_embedded_fallback(
                 && requested != name
                 && !(requested == "nvdec" && name == "cuda")
                 && !(requested == "rkmpp" && name == "mpp")
+                && !(matches!(requested, "cedarx" | "allwinner") && name == "cedarc")
             {
                 continue;
             }
@@ -232,16 +234,27 @@ fn select_embedded_fallback(
             }
         }
     }
-    let mpp_reason = backends
-        .iter()
-        .find(|backend| backend.backend == "mpp")
-        .and_then(|backend| backend.reason)
-        .unwrap_or("Rockchip MPP was not probed");
+    let hw_reason = ["cedarc", "mpp"]
+        .into_iter()
+        .filter_map(|name| {
+            backends
+                .iter()
+                .find(|backend| backend.backend == name)
+                .and_then(|backend| backend.reason)
+                .map(|reason| format!("{name}: {reason}"))
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let hw_reason = if hw_reason.is_empty() {
+        "Embedded hardware decoders (CedarX/MPP) were not probed".to_owned()
+    } else {
+        hw_reason
+    };
     LinuxVideoSelection {
         path: LinuxVideoPath::Software,
         use_vulkan_output: false,
         fallback_reason: Some(format!(
-            "No compatible embedded {requested} decoder supports the negotiated {} color profile. {mpp_reason}",
+            "No compatible embedded {requested} decoder supports the negotiated {} color profile. {hw_reason}",
             stream.codec.label(),
         )),
     }
@@ -318,17 +331,19 @@ fn select_video_path_for(
         .unwrap_or("auto")
         .to_ascii_lowercase();
     let presentation = capabilities.presentation_available(window_system);
-    let mpp_h264 = capabilities.decoder("mpp-h264").available;
-    let mpp_h265 = capabilities.decoder("mpp-h265").available;
-    let mpp = mpp_h264 || mpp_h265;
+    let cedarc = capabilities.decoder("cedarc-h264").available
+        || capabilities.decoder("cedarc-h265").available;
+    let mpp = capabilities.decoder("mpp-h264").available
+        || capabilities.decoder("mpp-h265").available;
     let vulkan = capabilities.backend_supports_all_codecs("vulkan-video");
     let cuda = capabilities.backend_supports_all_codecs("cuda");
     let ffmpeg = capabilities.backend_supports_all_codecs("ffmpeg-software");
     let vaapi = capabilities.decoder("vaapi-h264").available;
     let v4l2 = capabilities.decoder("v4l2-h264").available;
-    let hardware = mpp || vulkan || cuda || vaapi || v4l2;
+    let hardware = cedarc || mpp || vulkan || cuda || vaapi || v4l2;
 
     let preference = match requested.as_str() {
+        "cedarc" | "cedarx" | "allwinner" if cedarc => Some(DecoderPreference::CedarCOnly),
         "mpp" | "rkmpp" if mpp => Some(DecoderPreference::MppOnly),
         "vulkan" if vulkan => Some(DecoderPreference::VulkanOnly),
         "cuda" | "nvdec" if cuda => Some(DecoderPreference::CudaOnly),
@@ -336,7 +351,7 @@ fn select_video_path_for(
         "v4l2" if v4l2 => Some(DecoderPreference::V4l2Only),
         "software" | "ffmpeg" if ffmpeg => Some(DecoderPreference::SoftwareOnly),
         "hardware" if hardware => Some(DecoderPreference::HardwareOnly),
-        "auto" if mpp || vulkan || cuda || vaapi || v4l2 || ffmpeg => Some(DecoderPreference::Automatic),
+        "auto" if hardware || ffmpeg => Some(DecoderPreference::Automatic),
         _ => None,
     };
     if let Some(preference) = preference {
@@ -353,6 +368,7 @@ fn select_video_path_for(
     }
 
     let reason = match requested.as_str() {
+        "cedarc" | "cedarx" | "allwinner" => capabilities.decoder("cedarc-h264").detail,
         "mpp" | "rkmpp" => capabilities.decoder("mpp-h264").detail,
         "vulkan" => backend_unavailable_reason(capabilities, "vulkan-video"),
         "cuda" | "nvdec" => backend_unavailable_reason(capabilities, "cuda"),
@@ -360,7 +376,8 @@ fn select_video_path_for(
         "v4l2" => capabilities.decoder("v4l2-h264").detail,
         "software" | "ffmpeg" => backend_unavailable_reason(capabilities, "ffmpeg-software"),
         "hardware" => format!(
-            "no Linux hardware decoder is available (Rockchip MPP: {}; Vulkan Video: {}; CUDA/NVDEC: {}; VA-API: {}; V4L2: {})",
+            "no Linux hardware decoder is available (Allwinner CedarX: {}; Rockchip MPP: {}; Vulkan Video: {}; CUDA/NVDEC: {}; VA-API: {}; V4L2: {})",
+            capabilities.decoder("cedarc-h264").detail,
             capabilities.decoder("mpp-h264").detail,
             backend_unavailable_reason(capabilities, "vulkan-video"),
             backend_unavailable_reason(capabilities, "cuda"),
@@ -368,7 +385,8 @@ fn select_video_path_for(
             capabilities.decoder("v4l2-h264").detail,
         ),
         "auto" => format!(
-            "no Linux decoder is available (Rockchip MPP: {}; Vulkan Video: {}; CUDA/NVDEC: {}; FFmpeg software: {})",
+            "no Linux decoder is available (Allwinner CedarX: {}; Rockchip MPP: {}; Vulkan Video: {}; CUDA/NVDEC: {}; FFmpeg software: {})",
+            capabilities.decoder("cedarc-h264").detail,
             capabilities.decoder("mpp-h264").detail,
             backend_unavailable_reason(capabilities, "vulkan-video"),
             backend_unavailable_reason(capabilities, "cuda"),
@@ -398,7 +416,22 @@ pub(crate) fn video_backends() -> Vec<VideoBackendCapability> {
     let capabilities = capabilities();
     let window_system = selected_window_system();
     vec![
-        mpp_capability(capabilities),
+        embedded_hw_capability(
+            capabilities,
+            "cedarc",
+            "cedarc-h264",
+            "cedarc-h265",
+            "cedarc-dmabuf-gles",
+            "Allwinner CedarX does not support AV1 decode",
+        ),
+        embedded_hw_capability(
+            capabilities,
+            "mpp",
+            "mpp-h264",
+            "mpp-h265",
+            "mpp-drm-prime-dmabuf-gles",
+            "Rockchip MPP does not support AV1 on RK3326",
+        ),
         multi_codec_capability("vulkan", "vulkan-video", capabilities, window_system, false),
         multi_codec_capability("cuda", "cuda", capabilities, window_system, false),
         h264_capability("vaapi", "vaapi-h264", capabilities, window_system),
@@ -413,15 +446,20 @@ pub(crate) fn video_backends() -> Vec<VideoBackendCapability> {
     ]
 }
 
-fn mpp_capability(
+fn embedded_hw_capability(
     capabilities: &LinuxCapabilitySnapshot,
+    backend: &'static str,
+    h264_name: &str,
+    h265_name: &str,
+    zero_copy_mode: &'static str,
+    av1_reason: &'static str,
 ) -> VideoBackendCapability {
-    let h264_dec = capabilities.decoder("mpp-h264");
-    let h265_dec = capabilities.decoder("mpp-h265");
+    let h264_dec = capabilities.decoder(h264_name);
+    let h265_dec = capabilities.decoder(h265_name);
     let available = h264_dec.available || h265_dec.available;
     let h264_detail = h264_dec.detail;
     VideoBackendCapability {
-        backend: "mpp",
+        backend,
         platform: "linux",
         codecs: vec![
             CodecCapability {
@@ -446,12 +484,10 @@ fn mpp_capability(
                 color_qualities: None,
                 codec: "av1",
                 available: false,
-                reason: Some("Rockchip MPP does not support AV1 on RK3326"),
+                reason: Some(av1_reason),
             },
         ],
-        zero_copy_modes: available
-            .then_some(vec!["mpp-drm-prime-dmabuf-gles"])
-            .unwrap_or_default(),
+        zero_copy_modes: available.then_some(vec![zero_copy_mode]).unwrap_or_default(),
         available,
         reason: (!available).then(|| static_reason(h264_detail)),
     }
@@ -1003,6 +1039,8 @@ mod tests {
         }
         decoders.push(capability("vaapi-h264", false));
         decoders.push(capability("v4l2-h264", false));
+        decoders.push(capability("cedarc-h264", false));
+        decoders.push(capability("cedarc-h265", false));
         decoders.push(capability("mpp-h264", false));
         decoders.push(capability("mpp-h265", false));
         LinuxCapabilitySnapshot {
@@ -1092,5 +1130,70 @@ mod tests {
             "wayland"
         );
         assert_eq!(selected_window_system_for(None, None, true, true), "x11");
+    }
+
+    fn embedded_hw_backend(name: &'static str, zero_copy_mode: &'static str) -> VideoBackendCapability {
+        VideoBackendCapability {
+            backend: name,
+            platform: "linux",
+            codecs: vec![
+                CodecCapability {
+                    codec: "h264",
+                    available: true,
+                    reason: None,
+                    hdr_supported: Some(false),
+                    color_qualities: Some(vec!["8bit_420"]),
+                    hdr_color_qualities: None,
+                },
+                CodecCapability {
+                    codec: "h265",
+                    available: true,
+                    reason: None,
+                    hdr_supported: Some(false),
+                    color_qualities: Some(vec!["8bit_420"]),
+                    hdr_color_qualities: None,
+                },
+            ],
+            zero_copy_modes: vec![zero_copy_mode],
+            available: true,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn embedded_selection_prefers_cedarc_and_preserves_mpp_and_openh264() {
+        let cedarc_only = [embedded_hw_backend("cedarc", "cedarc-dmabuf-gles")];
+        for requested in ["auto", "hardware", "cedarc", "cedarx", "allwinner"] {
+            let selected = select_embedded_fallback(
+                requested,
+                crate::MediaStreamConfig::default(),
+                &cedarc_only,
+            );
+            let expected = if matches!(requested, "auto" | "hardware") {
+                DecoderPreference::HardwareOnly
+            } else {
+                DecoderPreference::CedarCOnly
+            };
+            assert_eq!(
+                selected.path,
+                LinuxVideoPath::Hardware(expected),
+                "requested={requested}"
+            );
+            assert!(selected.fallback_reason.is_none());
+        }
+
+        let mpp_only = [embedded_hw_backend("mpp", "mpp-drm-prime-dmabuf-gles")];
+        assert_eq!(
+            select_embedded_fallback("auto", crate::MediaStreamConfig::default(), &mpp_only).path,
+            LinuxVideoPath::Hardware(DecoderPreference::HardwareOnly)
+        );
+        assert_eq!(
+            select_embedded_fallback("mpp", crate::MediaStreamConfig::default(), &mpp_only).path,
+            LinuxVideoPath::Hardware(DecoderPreference::MppOnly)
+        );
+
+        let none = select_embedded_fallback("auto", crate::MediaStreamConfig::default(), &[]);
+        assert_eq!(none.path, LinuxVideoPath::Software);
+        assert!(none.fallback_reason.is_some());
     }
 }

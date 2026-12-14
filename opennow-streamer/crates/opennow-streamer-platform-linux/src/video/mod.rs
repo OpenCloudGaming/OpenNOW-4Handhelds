@@ -12,6 +12,7 @@ mod v4l2_request;
 mod vaapi;
 #[cfg(feature = "ffmpeg")]
 mod vaapi_probe;
+mod cedarc;
 mod mpp;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +35,7 @@ pub fn vaapi_color_support(codec: VideoCodec) -> VaapiColorSupport {
 
 #[cfg(feature = "ffmpeg")]
 pub(crate) use ffmpeg::{FfmpegDecoder, FfmpegMode};
+pub(crate) use cedarc::probe_cedarc;
 pub(crate) use mpp::probe_mpp;
 pub(crate) use v4l2::probe_v4l2_devices;
 
@@ -94,6 +96,13 @@ pub(crate) fn open_v4l2(
     device: Option<PathBuf>,
 ) -> Result<Box<dyn VideoDecoder>> {
     Ok(Box::new(v4l2::V4l2Decoder::open(format, device)?))
+}
+
+pub(crate) fn open_cedarc(
+    format: StreamFormat,
+    codec: VideoCodec,
+) -> Result<Box<dyn VideoDecoder>> {
+    Ok(Box::new(cedarc::CedarDecoder::open(format, codec)?))
 }
 
 pub(crate) fn open_mpp(

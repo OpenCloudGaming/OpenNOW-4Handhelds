@@ -4007,6 +4007,7 @@ const fn linux_decoder_name(
         opennow_streamer_platform_linux::DecoderBackend::VaApi => "VA-API/Vulkan",
         opennow_streamer_platform_linux::DecoderBackend::V4l2 => "V4L2/Vulkan",
         opennow_streamer_platform_linux::DecoderBackend::Ffmpeg => "FFmpeg software/Vulkan",
+        opennow_streamer_platform_linux::DecoderBackend::CedarC => "Allwinner CedarX/GLES",
         opennow_streamer_platform_linux::DecoderBackend::Mpp => "Rockchip MPP/GLES",
     }
 }

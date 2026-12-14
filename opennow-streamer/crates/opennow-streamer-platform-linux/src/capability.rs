@@ -1,8 +1,8 @@
 use crate::VideoCodec;
 use crate::audio::{AudioBackend, probe_audio_backend};
 use crate::video::{
-    probe_ffmpeg_cuda, probe_ffmpeg_software, probe_ffmpeg_vulkan, probe_mpp, probe_v4l2_devices,
-    probe_v4l2_request, probe_vaapi,
+    probe_cedarc, probe_ffmpeg_cuda, probe_ffmpeg_software, probe_ffmpeg_vulkan, probe_mpp,
+    probe_v4l2_devices, probe_v4l2_request, probe_vaapi,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +82,8 @@ pub fn probe_video_capabilities() -> (Vec<BackendCapability>, PresentationCapabi
 
     (
         vec![
+            BackendCapability::from_probe("cedarc-h264", probe_cedarc(VideoCodec::H264)),
+            BackendCapability::from_probe("cedarc-h265", probe_cedarc(VideoCodec::H265)),
             BackendCapability::from_probe("mpp-h264", probe_mpp(VideoCodec::H264)),
             BackendCapability::from_probe("mpp-h265", probe_mpp(VideoCodec::H265)),
             BackendCapability::from_probe("vaapi-h264", probe_vaapi()),

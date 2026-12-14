@@ -20,6 +20,7 @@ use crate::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DecoderBackend {
+    CedarC,
     Mpp,
     Vulkan,
     Cuda,
@@ -40,6 +41,7 @@ impl DecoderBackend {
 pub enum DecoderPreference {
     Automatic,
     HardwareOnly,
+    CedarCOnly,
     MppOnly,
     VulkanOnly,
     CudaOnly,
@@ -609,8 +611,10 @@ fn run_video_worker(
     let mut active_format = config.stream_format;
     let mut active_generation = 0;
     loop {
-        let poll_output = (backend == DecoderBackend::V4l2 || backend == DecoderBackend::Mpp)
-            && (config.codec == VideoCodec::H264 || config.codec == VideoCodec::H265);
+        let poll_output = matches!(
+            backend,
+            DecoderBackend::V4l2 | DecoderBackend::Mpp | DecoderBackend::CedarC
+        ) && (config.codec == VideoCodec::H264 || config.codec == VideoCodec::H265);
         let command =
             match commands.wait_pop(Duration::from_millis(if poll_output { 5 } else { 100 })) {
                 QueuePop::Item(command) => Some(command),
@@ -1184,6 +1188,7 @@ fn open_fallback_decoder(
 fn decoder_order(preference: DecoderPreference) -> &'static [DecoderBackend] {
     match preference {
         DecoderPreference::Automatic => &[
+            DecoderBackend::CedarC,
             DecoderBackend::Mpp,
             DecoderBackend::Vulkan,
             DecoderBackend::Cuda,
@@ -1192,22 +1197,26 @@ fn decoder_order(preference: DecoderPreference) -> &'static [DecoderBackend] {
             DecoderBackend::Ffmpeg,
         ],
         DecoderPreference::HardwareOnly => &[
+            DecoderBackend::CedarC,
             DecoderBackend::Mpp,
             DecoderBackend::Vulkan,
             DecoderBackend::Cuda,
             DecoderBackend::VaApi,
             DecoderBackend::V4l2,
         ],
+        DecoderPreference::CedarCOnly => &[DecoderBackend::CedarC],
         DecoderPreference::MppOnly => &[DecoderBackend::Mpp],
         DecoderPreference::VulkanOnly => &[DecoderBackend::Vulkan],
         DecoderPreference::CudaOnly => &[DecoderBackend::Cuda],
         DecoderPreference::VaApiThenV4l2 => &[
+            DecoderBackend::CedarC,
             DecoderBackend::Mpp,
             DecoderBackend::VaApi,
             DecoderBackend::V4l2,
             DecoderBackend::Ffmpeg,
         ],
         DecoderPreference::V4l2ThenVaApi => &[
+            DecoderBackend::CedarC,
             DecoderBackend::Mpp,
             DecoderBackend::V4l2,
             DecoderBackend::VaApi,
@@ -1228,6 +1237,7 @@ fn open_decoder(
         validate_decoder_presentation(backend)?;
     }
     match backend {
+        DecoderBackend::CedarC => crate::video::open_cedarc(format, config.codec),
         DecoderBackend::Mpp => crate::video::open_mpp(format, config.codec),
         #[cfg(all(feature = "ffmpeg", feature = "vulkan"))]
         DecoderBackend::Vulkan if config.embedded_presentation => {
