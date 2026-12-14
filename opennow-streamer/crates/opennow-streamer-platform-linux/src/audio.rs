@@ -6,6 +6,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr::NonNull;
 use std::slice;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use libloading::Library;
 
@@ -19,6 +20,13 @@ const PLC_CHUNK_TENTHS_MS: [usize; 6] = [600, 400, 200, 100, 50, 25];
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
+pub(crate) const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const PIPEWIRE_RESTART_INTERVAL: Duration = Duration::from_secs(5);
+const PIPEWIRE_LEAD_MS: usize = 40;
+// pw-cat drains its pipe only in real time, so audio queued past the lead is permanent
+// latency. Past this, the sink drops new audio until the pipe is back at the lead.
+const PIPEWIRE_MAX_QUEUED_MS: usize = 2 * PIPEWIRE_LEAD_MS;
+const PIPEWIRE_NODE_LATENCY: &str = "10ms";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioBackend {
@@ -374,7 +382,16 @@ unsafe fn opus_error(strerror: OpusStrError, code: c_int) -> String {
 
 pub(crate) trait AudioSink {
     fn backend(&self) -> AudioBackend;
-    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()>;
+    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<AudioWriteStatus>;
+    fn restart(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AudioWriteStatus {
+    Accepted,
+    Trimmed,
 }
 
 pub(crate) fn open_audio_sink(config: &AudioConfig) -> Result<Box<dyn AudioSink + Send>> {
@@ -566,11 +583,18 @@ impl AudioSink for AlsaSink {
         AudioBackend::Alsa
     }
 
-    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()> {
+    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<AudioWriteStatus> {
         let mut offset = 0;
+        let deadline = Instant::now() + AUDIO_WRITE_TIMEOUT;
         while offset < pcm.len() {
             if cancelled() {
                 return Err(Error::QueueClosed);
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::OutputStalled {
+                    subsystem: Subsystem::Alsa,
+                    reason: "PCM output did not complete within 250 ms",
+                });
             }
             let samples = &pcm[offset..pcm.len().min(offset + self.silence.len())];
             let samples = if self.muted.load(std::sync::atomic::Ordering::Acquire) {
@@ -588,8 +612,14 @@ impl AudioSink for AlsaSink {
             };
             if written < 0 {
                 if written as c_int == -libc::EAGAIN {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                     continue;
+                }
+                if written as c_int == -libc::ESTRPIPE {
+                    return Err(Error::DeviceLost {
+                        subsystem: Subsystem::Alsa,
+                        reason: "PCM output was suspended".to_owned(),
+                    });
                 }
                 let recovered =
                     unsafe { (self.recover)(self.handle.as_ptr(), written as c_int, 1) };
@@ -606,7 +636,7 @@ impl AudioSink for AlsaSink {
             }
             offset += written as usize * self.channels;
         }
-        Ok(())
+        Ok(AudioWriteStatus::Accepted)
     }
 }
 
@@ -627,7 +657,7 @@ impl Speaker {
     }
 
     pub fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()> {
-        self.sink.write(pcm, cancelled)
+        self.sink.write(pcm, cancelled).map(|_| ())
     }
 }
 
@@ -661,6 +691,16 @@ unsafe fn alsa_error(strerror: SndStrError, code: c_int) -> String {
 struct PipeWireSink {
     muted: Arc<std::sync::atomic::AtomicBool>,
     silence: Vec<u8>,
+    lead: Vec<f32>,
+    max_queued: usize,
+    trimming_since: Option<Instant>,
+    channels: usize,
+    command: Command,
+    process: Option<PipeWireProcess>,
+    last_restart: Option<Instant>,
+}
+
+struct PipeWireProcess {
     child: Child,
     stdin: ChildStdin,
 }
@@ -699,7 +739,7 @@ impl PipeWireSink {
                 "{\"node.dont-fallback\":true,\"node.dont-reconnect\":true}",
             ]);
         }
-        let mut child = command
+        command
             .args([
                 "--playback",
                 "--format",
@@ -708,29 +748,63 @@ impl PipeWireSink {
                 &config.sample_rate.to_string(),
                 "--channels",
                 &config.channels.to_string(),
+                "--latency",
+                PIPEWIRE_NODE_LATENCY,
                 "-",
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::null());
+        let process = PipeWireProcess::spawn(&mut command)?;
+        Ok(Self {
+            command,
+            process: Some(process),
+            last_restart: None,
+            muted: Arc::clone(&config.muted),
+            silence: vec![
+                0;
+                config.sample_rate as usize * config.channels as usize * OPUS_MAX_FRAME_MS
+                    / 1000
+                    * mem::size_of::<f32>()
+            ],
+            lead: vec![
+                0.0;
+                config.sample_rate as usize * config.channels as usize * PIPEWIRE_LEAD_MS
+                    / 1000
+            ],
+            max_queued: config.sample_rate as usize * config.channels as usize
+                * PIPEWIRE_MAX_QUEUED_MS
+                / 1000,
+            trimming_since: None,
+            channels: config.channels as usize,
+        })
+    }
+}
+
+impl PipeWireProcess {
+    fn spawn(command: &mut Command) -> Result<Self> {
+        let mut child = command
             .spawn()
             .map_err(|error| Error::io(Subsystem::PipeWire, error))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::backend(Subsystem::PipeWire, "pw-cat stdin was not created"))?;
-        let descriptor = std::os::fd::AsRawFd::as_raw_fd(&stdin);
+        let Some(stdin) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(Error::backend(
+                Subsystem::PipeWire,
+                "pw-cat stdin was not created",
+            ));
+        };
+        let mut process = Self { child, stdin };
+        let descriptor = std::os::fd::AsRawFd::as_raw_fd(&process.stdin);
         let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFL) };
         if flags < 0
             || unsafe { libc::fcntl(descriptor, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
         {
-            let error = io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(Error::io(Subsystem::PipeWire, error));
+            return Err(Error::io(Subsystem::PipeWire, io::Error::last_os_error()));
         }
         std::thread::sleep(std::time::Duration::from_millis(30));
-        if let Some(status) = child
+        if let Some(status) = process
+            .child
             .try_wait()
             .map_err(|error| Error::io(Subsystem::PipeWire, error))?
         {
@@ -739,17 +813,7 @@ impl PipeWireSink {
                 format!("pw-cat exited during startup with {status}"),
             ));
         }
-        Ok(Self {
-            child,
-            stdin,
-            muted: Arc::clone(&config.muted),
-            silence: vec![
-                0;
-                config.sample_rate as usize * config.channels as usize * OPUS_MAX_FRAME_MS
-                    / 1000
-                    * mem::size_of::<f32>()
-            ],
-        })
+        Ok(process)
     }
 }
 
@@ -758,8 +822,78 @@ impl AudioSink for PipeWireSink {
         AudioBackend::PipeWire
     }
 
-    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()> {
-        write_pipewire_pcm(&mut self.stdin, pcm, &self.silence, &self.muted, cancelled)
+    fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<AudioWriteStatus> {
+        let process = self.process.as_mut().ok_or_else(|| Error::DeviceLost {
+            subsystem: Subsystem::PipeWire,
+            reason: "pw-cat is not running".to_owned(),
+        })?;
+        if let Some(status) = process
+            .child
+            .try_wait()
+            .map_err(|error| Error::io(Subsystem::PipeWire, error))?
+        {
+            return Err(Error::DeviceLost {
+                subsystem: Subsystem::PipeWire,
+                reason: format!("pw-cat exited with {status}"),
+            });
+        }
+        let mut queued: c_int = 0;
+        if unsafe {
+            libc::ioctl(
+                std::os::fd::AsRawFd::as_raw_fd(&process.stdin),
+                libc::FIONREAD,
+                &mut queued,
+            )
+        } < 0
+        {
+            return Err(Error::io(Subsystem::PipeWire, io::Error::last_os_error()));
+        }
+        let queued_samples = queued as usize / mem::size_of::<f32>();
+        if queued_samples < self.lead.len() / 4 {
+            write_pipewire_pcm(
+                &mut process.stdin,
+                &self.lead[..(self.lead.len() - queued_samples).next_multiple_of(self.channels)],
+                &self.silence,
+                &self.muted,
+                cancelled,
+            )?;
+        } else if queued_samples > self.max_queued
+            || (self.trimming_since.is_some() && queued_samples > self.lead.len())
+        {
+            let since = *self.trimming_since.get_or_insert_with(Instant::now);
+            if since.elapsed() >= AUDIO_WRITE_TIMEOUT {
+                return Err(Error::OutputStalled {
+                    subsystem: Subsystem::PipeWire,
+                    reason: "pw-cat input did not drain within 250 ms",
+                });
+            }
+            return Ok(AudioWriteStatus::Trimmed);
+        }
+        self.trimming_since = None;
+        write_pipewire_pcm(
+            &mut process.stdin,
+            pcm,
+            &self.silence,
+            &self.muted,
+            cancelled,
+        )?;
+        Ok(AudioWriteStatus::Accepted)
+    }
+
+    fn restart(&mut self) -> Result<bool> {
+        drop(self.process.take());
+        if self
+            .last_restart
+            .is_some_and(|last| last.elapsed() < PIPEWIRE_RESTART_INTERVAL)
+        {
+            return Err(Error::unavailable(
+                Subsystem::PipeWire,
+                "pw-cat failed again within the 5 second recovery interval",
+            ));
+        }
+        self.last_restart = Some(Instant::now());
+        self.process = Some(PipeWireProcess::spawn(&mut self.command)?);
+        Ok(true)
     }
 }
 
@@ -773,9 +907,16 @@ fn write_pipewire_pcm(
     let bytes = unsafe { slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), mem::size_of_val(pcm)) };
     let mut offset = 0;
     let mut sample_muted = false;
+    let deadline = Instant::now() + AUDIO_WRITE_TIMEOUT;
     while offset < bytes.len() {
         if cancelled() {
             return Err(Error::QueueClosed);
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::OutputStalled {
+                subsystem: Subsystem::PipeWire,
+                reason: "pw-cat input did not drain within 250 ms",
+            });
         }
         let partial_sample_bytes = offset % mem::size_of::<f32>();
         let end = if partial_sample_bytes == 0 {
@@ -813,9 +954,8 @@ fn write_pipewire_pcm(
     Ok(())
 }
 
-impl Drop for PipeWireSink {
+impl Drop for PipeWireProcess {
     fn drop(&mut self) {
-        let _ = self.stdin.flush();
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -837,6 +977,203 @@ fn find_in_path(executable: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use opus::{Application, Channels, Encoder as OpusEncoder};
+
+    fn pipewire_test_command(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    fn pipewire_test_sink(script: &str) -> PipeWireSink {
+        let mut command = pipewire_test_command(script);
+        let process = PipeWireProcess::spawn(&mut command).expect("audio child");
+        assert!(
+            unsafe {
+                libc::fcntl(
+                    std::os::fd::AsRawFd::as_raw_fd(&process.stdin),
+                    libc::F_SETPIPE_SZ,
+                    4096,
+                )
+            } > 0
+        );
+        PipeWireSink {
+            command,
+            process: Some(process),
+            last_restart: None,
+            muted: AudioConfig::default().muted,
+            silence: vec![0; 46_080],
+            lead: Vec::new(),
+            max_queued: usize::MAX,
+            trimming_since: None,
+            channels: 2,
+        }
+    }
+
+    fn assert_child_reaped(pid: u32) {
+        let mut status = 0;
+        assert_eq!(
+            unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) },
+            -1
+        );
+        assert_eq!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ECHILD)
+        );
+    }
+
+    #[test]
+    fn alsa_backpressure_and_suspend_do_not_pin_the_audio_worker() {
+        static RECOVER_CALLS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+
+        unsafe extern "C" fn blocked(
+            _: *mut c_void,
+            _: *const c_void,
+            _: libc::c_ulong,
+        ) -> libc::c_long {
+            -libc::EAGAIN as libc::c_long
+        }
+
+        unsafe extern "C" fn suspended(
+            _: *mut c_void,
+            _: *const c_void,
+            _: libc::c_ulong,
+        ) -> libc::c_long {
+            -libc::ESTRPIPE as libc::c_long
+        }
+
+        unsafe extern "C" fn recover(_: *mut c_void, _: c_int, _: c_int) -> c_int {
+            RECOVER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            0
+        }
+
+        let mut sink = AlsaSink::open(&AudioConfig {
+            alsa_device: "null".to_owned(),
+            ..AudioConfig::default()
+        })
+        .expect("ALSA null output");
+        sink.recover = recover;
+        for (writei, stalls) in [
+            (blocked as SndPcmWriteI, true),
+            (suspended as SndPcmWriteI, false),
+        ] {
+            sink.writei = writei;
+            let start = Instant::now();
+            let result = sink.write(&[0.0; 960], &|| start.elapsed() >= Duration::from_secs(1));
+            assert!(
+                matches!(
+                    (stalls, &result),
+                    (
+                        true,
+                        Err(Error::OutputStalled {
+                            subsystem: Subsystem::Alsa,
+                            ..
+                        })
+                    ) | (
+                        false,
+                        Err(Error::DeviceLost {
+                            subsystem: Subsystem::Alsa,
+                            ..
+                        })
+                    )
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(RECOVER_CALLS.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn pipewire_stalled_child_is_reaped_before_replacement_and_on_shutdown() {
+        let mut sink = pipewire_test_sink("exec sleep 30");
+        let old_pid = sink.process.as_ref().unwrap().child.id();
+        let start = Instant::now();
+        let result = sink.write(&[0.25; 1920], &|| start.elapsed() >= Duration::from_secs(1));
+        assert!(
+            matches!(result, Err(Error::OutputStalled { .. })),
+            "{result:?}"
+        );
+        sink.command = pipewire_test_command("exec cat > /dev/null");
+        assert!(sink.restart().expect("replacement child"));
+        assert_child_reaped(old_pid);
+        sink.write(&[0.25; 1920], &|| false)
+            .expect("recovered output");
+        let new_pid = sink.process.as_ref().unwrap().child.id();
+        let start = Instant::now();
+        drop(sink);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_child_reaped(new_pid);
+    }
+
+    #[test]
+    fn pipewire_child_exit_is_detected_and_the_same_command_can_restart() {
+        let mut sink = pipewire_test_sink("exec cat > /dev/null");
+        let process = sink.process.as_mut().unwrap();
+        process.child.kill().unwrap();
+        process.child.wait().unwrap();
+        let result = sink.write(&[0.25; 1920], &|| false);
+        assert!(
+            matches!(result, Err(Error::DeviceLost { .. })),
+            "{result:?}"
+        );
+        assert!(sink.restart().expect("restart exited child"));
+        sink.write(&[0.25; 1920], &|| false)
+            .expect("recovered output");
+    }
+
+    #[test]
+    fn pipewire_failed_restart_leaves_no_old_child() {
+        let mut sink = pipewire_test_sink("exec sleep 30");
+        let pid = sink.process.as_ref().unwrap().child.id();
+        sink.command = pipewire_test_command("exit 7");
+        assert!(sink.restart().is_err());
+        assert_child_reaped(pid);
+        assert!(sink.process.is_none());
+        assert!(matches!(
+            sink.write(&[0.0; 960], &|| false),
+            Err(Error::DeviceLost { .. })
+        ));
+    }
+
+    #[test]
+    fn pipewire_persistent_stall_cannot_respawn_continuously() {
+        let mut sink = pipewire_test_sink("exec sleep 30");
+        for _ in 0..2 {
+            let start = Instant::now();
+            let result = sink.write(&[0.25; 48_000], &|| {
+                start.elapsed() >= Duration::from_secs(1)
+            });
+            assert!(
+                matches!(result, Err(Error::OutputStalled { .. })),
+                "{result:?}"
+            );
+            let pid = sink.process.as_ref().unwrap().child.id();
+            if sink.last_restart.is_none() {
+                assert!(sink.restart().expect("first restart"));
+            } else {
+                assert!(sink.restart().is_err());
+                assert!(sink.process.is_none());
+            }
+            assert_child_reaped(pid);
+        }
+    }
+
+    #[test]
+    fn pipewire_stalled_child_observes_shutdown_cancellation() {
+        let mut sink = pipewire_test_sink("exec sleep 30");
+        let pid = sink.process.as_ref().unwrap().child.id();
+        let start = Instant::now();
+        let result = sink.write(&[0.25; 1920], &|| {
+            start.elapsed() >= Duration::from_millis(20)
+        });
+        assert!(matches!(result, Err(Error::QueueClosed)), "{result:?}");
+        drop(sink);
+        assert_child_reaped(pid);
+    }
 
     fn encoded_frame(
         encoder: &mut OpusEncoder,
@@ -1222,6 +1559,182 @@ mod tests {
     }
 
     #[test]
+    fn pipewire_stalled_writes_report_device_loss_before_cancellation() {
+        struct StalledWriter;
+
+        impl Write for StalledWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let start = std::time::Instant::now();
+        let result = write_pipewire_pcm(
+            &mut StalledWriter,
+            &[0.0; 960],
+            &[0; 3840],
+            &AudioConfig::default().muted,
+            &|| start.elapsed() >= std::time::Duration::from_secs(1),
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::OutputStalled {
+                    subsystem: Subsystem::PipeWire,
+                    ..
+                })
+            ),
+            "a stalled output must report a stall, got {result:?}"
+        );
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn pipewire_trickling_writes_cannot_extend_the_write_budget() {
+        struct TricklingWriter;
+
+        impl Write for TricklingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(1)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let start = Instant::now();
+        let result = write_pipewire_pcm(
+            &mut TricklingWriter,
+            &[0.0; 960],
+            &[0; 3840],
+            &AudioConfig::default().muted,
+            &|| start.elapsed() >= Duration::from_secs(1),
+        );
+        assert!(
+            matches!(result, Err(Error::OutputStalled { .. })),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn pipewire_output_keeps_a_lead_ahead_of_the_reader() {
+        let mut sink = pipewire_test_sink("sleep 5");
+        sink.lead = vec![0.0; 16];
+        let queued = |sink: &PipeWireSink| {
+            let mut bytes: c_int = 0;
+            let descriptor = std::os::fd::AsRawFd::as_raw_fd(&sink.process.as_ref().unwrap().stdin);
+            assert_eq!(
+                unsafe { libc::ioctl(descriptor, libc::FIONREAD, &mut bytes) },
+                0
+            );
+            bytes as usize / mem::size_of::<f32>()
+        };
+        sink.write(&[0.25; 4], &|| false).expect("first PCM");
+        assert_eq!(queued(&sink), 20);
+        sink.write(&[0.25; 4], &|| false)
+            .expect("PCM with lead in place");
+        assert_eq!(queued(&sink), 24);
+    }
+
+    #[test]
+    fn pipewire_backlog_is_dropped_back_down_to_the_lead() {
+        let mut sink = pipewire_test_sink("sleep 5");
+        sink.lead = vec![0.0; 16];
+        let queued = |sink: &PipeWireSink| {
+            let mut bytes: c_int = 0;
+            let descriptor = std::os::fd::AsRawFd::as_raw_fd(&sink.process.as_ref().unwrap().stdin);
+            assert_eq!(
+                unsafe { libc::ioctl(descriptor, libc::FIONREAD, &mut bytes) },
+                0
+            );
+            bytes as usize / mem::size_of::<f32>()
+        };
+        sink.write(&[0.25; 24], &|| false).expect("lead and PCM");
+        assert_eq!(queued(&sink), 40);
+        sink.max_queued = 32;
+        let start = Instant::now();
+        assert_eq!(
+            sink.write(&[0.25; 4], &|| false)
+                .expect("backlog past the cap"),
+            AudioWriteStatus::Trimmed,
+        );
+        assert_eq!(queued(&sink), 40, "audio past the cap must be dropped");
+        assert!(
+            start.elapsed() < Duration::from_millis(50),
+            "dropping must not block"
+        );
+        sink.max_queued = usize::MAX;
+        assert_eq!(
+            sink.write(&[0.25; 4], &|| false)
+                .expect("backlog above the lead"),
+            AudioWriteStatus::Trimmed,
+        );
+        assert_eq!(
+            queued(&sink),
+            40,
+            "dropping continues until the pipe is back at the lead"
+        );
+        std::thread::sleep(AUDIO_WRITE_TIMEOUT);
+        assert!(
+            matches!(
+                sink.write(&[0.25; 4], &|| false),
+                Err(Error::OutputStalled { .. })
+            ),
+            "a pipe that never drains is a stalled pw-cat"
+        );
+    }
+
+    #[test]
+    fn pipewire_transient_backpressure_preserves_pcm() {
+        struct BackpressuredWriter {
+            attempts: usize,
+            bytes: Vec<u8>,
+        }
+
+        impl Write for BackpressuredWriter {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.attempts += 1;
+                if self.attempts <= 3 {
+                    return Err(io::ErrorKind::WouldBlock.into());
+                }
+                self.bytes.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = BackpressuredWriter {
+            attempts: 0,
+            bytes: Vec::new(),
+        };
+        let samples = [0.25f32, -0.25, 0.5, -0.5];
+        write_pipewire_pcm(
+            &mut writer,
+            &samples,
+            &[0; 16],
+            &AudioConfig::default().muted,
+            &|| false,
+        )
+        .expect("temporary backpressure");
+        assert_eq!(
+            writer.bytes,
+            samples
+                .into_iter()
+                .flat_map(f32::to_ne_bytes)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn fixed_audio_output_validates_backend_and_forbids_fallback() {
         assert!(AudioConfig::default().validate().is_ok());
         for name in ["pipewire:usb.speakers", "alsa:front:CARD=USB"] {
@@ -1278,6 +1791,31 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated PipeWire server with opennow_test_output sink"]
+    fn pipewire_output_restart_recovers_a_stopped_child() {
+        let config = AudioConfig {
+            output_device: "pipewire:opennow_test_output".to_owned(),
+            ..AudioConfig::default()
+        };
+        let mut sink = PipeWireSink::open(&config).expect("selected PipeWire output");
+        let pid = sink.process.as_ref().unwrap().child.id();
+        assert_eq!(unsafe { libc::kill(pid as libc::pid_t, libc::SIGSTOP) }, 0);
+        let start = Instant::now();
+        let result = sink.write(&[0.25; 48_000], &|| {
+            start.elapsed() >= Duration::from_secs(2)
+        });
+        assert!(
+            matches!(result, Err(Error::OutputStalled { .. })),
+            "{result:?}"
+        );
+        assert!(sink.restart().expect("restart stopped pw-cat"));
+        assert_child_reaped(pid);
+        let start = Instant::now();
+        sink.write(&[0.25; 1920], &|| start.elapsed() >= Duration::from_secs(2))
+            .expect("PCM after pw-cat restart");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated PipeWire server with opennow_test_output sink"]
     fn selected_pipewire_output_opens_and_survives_enumeration() {
         let config = AudioConfig {
             output_device: "pipewire:opennow_test_output".to_owned(),
@@ -1288,7 +1826,7 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         sink.write(&[0.0; 960], &|| std::time::Instant::now() >= deadline)
             .expect("initial PCM write");
-        let pid = sink.child.id();
+        let pid = sink.process.as_ref().expect("running pw-cat").child.id();
         loop {
             let bytes = crate::audio_devices::bounded_command_output(
                 &mut Command::new("pw-dump"),

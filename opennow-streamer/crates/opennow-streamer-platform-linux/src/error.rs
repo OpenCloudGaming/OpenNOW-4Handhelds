@@ -32,6 +32,11 @@ pub enum Error {
         subsystem: Subsystem,
         reason: String,
     },
+    #[error("{subsystem:?} output stalled: {reason}")]
+    OutputStalled {
+        subsystem: Subsystem,
+        reason: &'static str,
+    },
     #[error("invalid media format: {0}")]
     InvalidFormat(String),
     #[error("queue is closed")]
