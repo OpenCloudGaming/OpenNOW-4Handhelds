@@ -1,4 +1,5 @@
 build/
+build-*/
 .cache/
 **/target/
 *.log
@@ -6,3 +7,5 @@ data/
 *.tokens.json
 gfn_tokens.json
 .env
+.DS_Store
+**/.DS_Store

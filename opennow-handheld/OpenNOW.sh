@@ -6,6 +6,10 @@ if [ -d "/opt/system/Tools/PortMaster/" ]; then
   controlfolder="/opt/system/Tools/PortMaster"
 elif [ -d "/opt/tools/PortMaster/" ]; then
   controlfolder="/opt/tools/PortMaster"
+elif [ -d "/userdata/system/.local/share/PortMaster/" ]; then
+  controlfolder="/userdata/system/.local/share/PortMaster"
+elif [ -d "/mnt/SDCARD/Data/.local/share/PortMaster/" ]; then
+  controlfolder="/mnt/SDCARD/Data/.local/share/PortMaster"
 elif [ -d "$XDG_DATA_HOME/PortMaster/" ]; then
   controlfolder="$XDG_DATA_HOME/PortMaster"
 else
@@ -35,18 +39,31 @@ cd "$GAMEDIR" || exit 1
 export XDG_DATA_HOME="$DATADIR"
 export OPENNOW_DATA_DIR="$DATADIR"
 
-# RK3326 exposes the H.264 decoder as /dev/vpu_service, owned by root.
-if [ -e /dev/vpu_service ] && [ ! -w /dev/vpu_service ]; then
-  if [ "$(id -u)" -eq 0 ]; then
-    chmod a+rw /dev/vpu_service
-  elif [ -n "${ESUDO:-}" ]; then
-    $ESUDO chmod a+rw /dev/vpu_service 2>/dev/null || true
-  else
-    sudo -n chmod a+rw /dev/vpu_service 2>/dev/null || true
+ensure_device_rw() {
+  local dev="$1"
+  if [ -e "$dev" ] && [ ! -w "$dev" ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      chmod a+rw "$dev"
+    elif [ -n "${ESUDO:-}" ]; then
+      $ESUDO chmod a+rw "$dev" 2>/dev/null || true
+    else
+      sudo -n chmod a+rw "$dev" 2>/dev/null || true
+    fi
   fi
-fi
+}
+
+# RK3326 exposes the H.264 decoder as /dev/vpu_service, owned by root.
+ensure_device_rw /dev/vpu_service
+# Allwinner A523 exposes CedarX / DMA-BUF heaps via /dev/cedar_dev and /dev/dma_heap/*.
+ensure_device_rw /dev/cedar_dev
+for heap in /dev/dma_heap/*; do
+  ensure_device_rw "$heap"
+done
 
 export LD_LIBRARY_PATH="$GAMEDIR/libraries${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+if [ -d "/usr/trimui/lib" ]; then
+  export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:/usr/trimui/lib"
+fi
 
 # Same controller list PortMaster gives every port. Select and Start are still
 # this port's own buttons; the gamepad map supplies the rest.
