@@ -267,7 +267,9 @@ fn load_from_str(text: &str, display: (u32, u32)) -> Option<(Profile, bool)> {
         codec: text_or(&value, "codec", &fallback.codec),
         color_quality: text_or(&value, "colorQuality", &fallback.color_quality),
         resolution: text_or(&value, "resolution", &fallback.resolution),
-        aspect_ratio: text_or(&value, "aspectRatio", &fallback.aspect_ratio),
+        // Left empty when missing so it is derived below from the saved
+        // resolution first, and from the display only when none is valid.
+        aspect_ratio: text_or(&value, "aspectRatio", ""),
         fps: value
             .get("fps")
             .and_then(|item| {
@@ -764,5 +766,27 @@ mod tests {
         let (profile_on, needs_save_on) = load_from_str(on, (1280, 720)).expect("valid json");
         assert!(profile_on.vsync);
         assert!(!needs_save_on);
+    }
+
+    #[test]
+    fn load_from_str_derives_missing_aspect_from_saved_resolution() {
+        let (profile, _) =
+            load_from_str(r#"{"resolution":"1280x720"}"#, (640, 480)).expect("valid json");
+        assert_eq!(profile.aspect_ratio, "16:9");
+
+        let (profile, _) =
+            load_from_str(r#"{"resolution":"1280x720","aspectRatio":""}"#, (640, 480))
+                .expect("valid json");
+        assert_eq!(profile.aspect_ratio, "16:9");
+
+        let (profile, _) = load_from_str(r#"{}"#, (640, 480)).expect("valid json");
+        assert_eq!(profile.aspect_ratio, "4:3");
+
+        let (profile, _) = load_from_str(
+            r#"{"resolution":"1280x720","aspectRatio":"16:10"}"#,
+            (640, 480),
+        )
+        .expect("valid json");
+        assert_eq!(profile.aspect_ratio, "16:10");
     }
 }
