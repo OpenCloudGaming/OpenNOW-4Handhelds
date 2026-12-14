@@ -355,6 +355,41 @@ fn hinted_active_get_never_treats_discovery_or_read_errors_as_termination() {
 }
 
 #[test]
+fn hinted_active_get_rediscovers_then_reads_only_the_exact_seat() {
+    let mut responses = reconciliation_discovery();
+    responses.insert(1, (503, json!({})));
+    responses.push((
+        200,
+        json!({"requestStatus":{"statusCode":1},"session":{"sessionId":"seat-a","status":3}}),
+    ));
+    let paths = [
+        "/v2/serverInfo",
+        "/v2/session",
+        "/v2/session",
+        "/v2/session/seat-a",
+    ];
+    let (url, worker) = mock_requests(responses, move |index, request| {
+        assert!(request.starts_with(&format!("GET {} ", paths[index])));
+        assert!(request.contains("GFNJWT test-access"));
+    });
+    let (mut service, path) = service(&url);
+    service
+        .cloudmatch
+        .set_test_control_base(url::Url::parse(&url).unwrap());
+    let result = service
+        .reconcile_active_session(&reconciliation_hint(), &json!({}))
+        .unwrap();
+    assert_eq!(result["session"]["sessionId"], "seat-a");
+    assert_eq!(result["session"]["ownerScope"]["generation"], 7);
+    assert_eq!(
+        result["session"]["streamingBaseUrl"],
+        DEFAULT_STREAMING_URL.trim_end_matches('/')
+    );
+    worker.join().unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn hinted_active_get_fences_cancellation_and_account_changes_before_adoption() {
     for cancel in [false, true] {
         for status in [3, 7, 404] {
