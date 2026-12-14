@@ -1245,6 +1245,7 @@ impl MediaSession {
                     feedback,
                     host_commands,
                     stream,
+                    audio_device,
                     frames,
                 );
             }
@@ -1396,6 +1397,7 @@ impl MediaSession {
         feedback: Sender<MediaFeedback>,
         host_commands: Sender<HostCommand>,
         stream: MediaStreamConfig,
+        audio_device: &opennow_streamer_protocol::AudioOutputDevice,
         frames: crate::GraphicsFramePublisher,
     ) -> Result<Self, String> {
         if stream.codec != MediaVideoCodec::H264 {
@@ -1433,15 +1435,32 @@ impl MediaSession {
             .spawn(move || run_openh264_publisher(video_shared, video_decoder, video_frames, producer))
             .map_err(|error| format!("failed to start the bundled H.264 decoder: {error}"))?;
         let audio_shared = Arc::clone(&shared);
-        let audio_worker = thread::Builder::new()
+        let audio_worker = match thread::Builder::new()
             .name("opennow-openh264-audio".to_owned())
             .spawn(move || run_audio_decoder(audio_shared, audio_decoder))
-            .map_err(|error| format!("failed to start audio decode: {error}"))?;
+        {
+            Ok(worker) => worker,
+            Err(error) => {
+                shared.video.close();
+                let _ = video_worker.join();
+                return Err(format!("failed to start audio decode: {error}"));
+            }
+        };
         let playback_shared = Arc::clone(&shared);
-        let playback = thread::Builder::new()
+        let output_device = audio_device.device_name().unwrap_or_default().to_owned();
+        let playback = match thread::Builder::new()
             .name("opennow-openh264-speakers".to_owned())
-            .spawn(move || run_speaker_playback(playback_shared))
-            .map_err(|error| format!("failed to start speaker playback: {error}"))?;
+            .spawn(move || run_speaker_playback(playback_shared, &output_device))
+        {
+            Ok(worker) => worker,
+            Err(error) => {
+                shared.video.close();
+                shared.audio.close();
+                let _ = video_worker.join();
+                let _ = audio_worker.join();
+                return Err(format!("failed to start speaker playback: {error}"));
+            }
+        };
         eprintln!("stream: using bundled OpenH264 decoder");
         Ok(Self {
             sink: MediaSink { shared },
@@ -3427,8 +3446,8 @@ fn write_rgba_rows(
 }
 
 #[cfg(target_os = "linux")]
-fn run_speaker_playback(shared: Arc<SharedPipeline>) {
-    let mut speaker = match opennow_streamer_platform_linux::Speaker::open() {
+fn run_speaker_playback(shared: Arc<SharedPipeline>, output_device: &str) {
+    let mut speaker = match opennow_streamer_platform_linux::Speaker::open_device(output_device) {
         Ok(speaker) => speaker,
         Err(error) => {
             eprintln!("stream: speakers did not open: {error}");

@@ -610,15 +610,22 @@ impl AudioSink for AlsaSink {
     }
 }
 
-/// Default speakers for the bundled software decoder. ALSA first, then PipeWire.
+/// Speakers for the bundled software decoder. ALSA first, then PipeWire.
 pub struct Speaker {
     sink: Box<dyn AudioSink + Send>,
 }
 
 impl Speaker {
+    /// Opens the default output.
     pub fn open() -> Result<Self> {
+        Self::open_device("")
+    }
+
+    /// Opens a `pipewire:` or `alsa:` output device, or the default output when empty.
+    pub fn open_device(output_device: &str) -> Result<Self> {
         let config = AudioConfig {
             preference: AudioBackendPreference::AlsaThenPipeWire,
+            output_device: output_device.to_owned(),
             ..AudioConfig::default()
         };
         Ok(Self {
