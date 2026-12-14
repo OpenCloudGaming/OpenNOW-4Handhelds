@@ -254,16 +254,17 @@ impl CloudMatchService {
         }
         crate::requests::check()?;
         session_params["networkTestSessionId"] = json!(network_test["sessionId"].as_str());
-        let body = build_create_body(&app_id, &session_params, settings, device_id);
+        let mut body = build_create_body(&app_id, &session_params, settings, device_id);
         let mut url = base
             .join("v2/session")
             .map_err(|_| invalid("Invalid CloudMatch session URL"))?;
         crate::language::append_session_preferences(&mut url, settings);
-        let headers = cloudmatch_headers_with(
+        let mut headers = cloudmatch_headers_with(
             token,
             device_id,
             settings["allianceWebrtcCompatibility"] == true,
         )?;
+        apply_session_client_identity(auth, &mut body, &mut headers);
         let response = client
             .post(url)
             .headers(headers.clone())
@@ -1057,12 +1058,14 @@ impl CloudMatchService {
                 .join(&format!("v2/session/{session_id}"))
                 .map_err(|_| invalid("Invalid CloudMatch claim URL"))?;
             crate::language::append_session_preferences(&mut url, settings);
-            let body = build_resume_body(&app_id, session, settings, device_id);
+            let mut body = build_resume_body(&app_id, session, settings, device_id);
+            let mut resume_headers = headers.clone();
+            apply_session_client_identity(auth, &mut body, &mut resume_headers);
             #[cfg(test)]
             let url = self.fixture_url(url);
             let response = client
                 .put(url)
-                .headers(headers.clone())
+                .headers(resume_headers)
                 .json(&body)
                 .send()
                 .map_err(|error| network("Session claim failed", error))?;
@@ -2308,6 +2311,28 @@ fn cloudmatch_headers_with(
     Ok(headers)
 }
 
+fn apply_session_client_identity(auth: &AuthSession, body: &mut Value, headers: &mut HeaderMap) {
+    if !auth.provider.code.trim().eq_ignore_ascii_case("NVIDIA") || !reported_webrtc_session(body) {
+        return;
+    }
+
+    // A native client identity can provision an RTSPS-only seat even when the
+    // request body asks for WebRTC. Match the desktop browser profile used by
+    // Android for NVIDIA WebRTC CREATE and RESUME.
+    const DESKTOP_BROWSER_USER_AGENT: HeaderValue = HeaderValue::from_static(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36",
+    );
+    body["sessionRequestData"]["clientPlatformName"] = json!("browser");
+    headers.insert(USER_AGENT, DESKTOP_BROWSER_USER_AGENT);
+    headers.insert("x-nv-client-identity", DESKTOP_BROWSER_USER_AGENT);
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert("nv-browser-type", HeaderValue::from_static("CHROME"));
+    headers.insert("nv-client-streamer", HeaderValue::from_static("WEBRTC"));
+    headers.insert("nv-client-type", HeaderValue::from_static("BROWSER"));
+    headers.insert("nv-device-os", HeaderValue::from_static("WINDOWS"));
+    headers.insert("nv-device-make", HeaderValue::from_static("UNKNOWN"));
+}
+
 fn insert_header(
     headers: &mut HeaderMap,
     name: impl reqwest::header::IntoHeaderName,
@@ -3188,6 +3213,14 @@ mod tests {
         replies: Vec<(u16, Value)>,
         on_request: impl Fn(usize) + Send + 'static,
     ) -> (Url, thread::JoinHandle<Vec<String>>) {
+        session_server_with_capture(replies, on_request, false)
+    }
+
+    fn session_server_with_capture(
+        replies: Vec<(u16, Value)>,
+        on_request: impl Fn(usize) + Send + 'static,
+        capture_details: bool,
+    ) -> (Url, thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
@@ -3201,11 +3234,15 @@ mod tests {
                 let mut reader = BufReader::new(&stream);
                 let mut line = String::new();
                 reader.read_line(&mut line).unwrap();
-                requests.push(line.trim().to_owned());
+                let mut request = line;
+                let mut line = String::new();
                 let mut length = 0;
                 loop {
                     line.clear();
                     assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if capture_details {
+                        request.push_str(&line);
+                    }
                     if line == "\r\n" {
                         break;
                     }
@@ -3213,7 +3250,14 @@ mod tests {
                         length = value.trim().parse().unwrap();
                     }
                 }
-                reader.read_exact(&mut vec![0; length]).unwrap();
+                let mut payload = vec![0; length];
+                reader.read_exact(&mut payload).unwrap();
+                if capture_details {
+                    request.push_str(std::str::from_utf8(&payload).unwrap());
+                    requests.push(request);
+                } else {
+                    requests.push(request.trim().to_owned());
+                }
                 on_request(index);
                 let body = body.to_string();
                 write!(stream, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -6742,5 +6786,97 @@ mod tests {
         );
         assert_eq!(created["session"]["sessionId"], "A");
         server.join().unwrap();
+    }
+
+    fn assert_browser_identity(request: &str, browser: bool) {
+        let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+        let headers = headers.to_ascii_lowercase();
+        assert!(headers.contains(if browser {
+            "\r\nnv-client-type: browser"
+        } else {
+            "\r\nnv-client-type: native"
+        }));
+        assert!(headers.contains(if browser {
+            "\r\nnv-client-streamer: webrtc"
+        } else {
+            "\r\nnv-client-streamer: nvidia-classic"
+        }));
+        if browser {
+            assert!(headers.contains("\r\nnv-device-os: windows"));
+            assert!(headers.contains("\r\nnv-device-make: unknown"));
+            assert!(headers.contains("\r\nx-device-id: device"));
+            assert!(headers.contains("\r\nx-nv-client-identity: mozilla/5.0 (windows"));
+            assert!(headers.contains("\r\nuser-agent: mozilla/5.0 (windows"));
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["sessionRequestData"]["clientPlatformName"], "browser");
+        }
+    }
+
+    #[test]
+    fn nvidia_webrtc_create_and_resume_use_browser_client_identity() {
+        let mut auth = conflict_auth();
+        auth.provider.code = "NVIDIA".into();
+        let webrtc_settings = json!({"allianceWebrtcCompatibility": true});
+        let native_settings = json!({"allianceWebrtcCompatibility": false});
+
+        // CREATE: WebRTC uses browser identity, non-WebRTC stays native.
+        for (settings, browser) in [(&webrtc_settings, true), (&native_settings, false)] {
+            let (base, server) = session_server_with_capture(
+                vec![(
+                    200,
+                    json!({"requestStatus":{"statusCode":1},"session":{"sessionId":"A","status":1}}),
+                )],
+                |_| {},
+                true,
+            );
+            let client = Client::builder().no_proxy().build().unwrap();
+            let service = CloudMatchService::new(client.clone());
+            service
+                .create_at(
+                    &json!({"appId":"123"}),
+                    settings,
+                    &auth,
+                    "device",
+                    || Ok((client, base)),
+                )
+                .unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].starts_with("POST "));
+            assert_browser_identity(&requests[0], browser);
+        }
+
+        // RESUME: WebRTC seat uses browser identity on PUT even when settings omit it.
+        let webrtc_seat = json!({
+            "requestStatus":{"statusCode":1},
+            "session":{
+                "sessionId":"A",
+                "status":2,
+                "sessionRequestData":{
+                    "secureRTSPSupported":false,
+                    "metaData":[{"key":"GSStreamerType","value":"WebRTC"}]
+                }
+            }
+        });
+        let (base, server) = session_server_with_capture(
+            vec![
+                (200, webrtc_seat.clone()),
+                (200, json!({"requestStatus":{"statusCode":1}})),
+            ],
+            |_| {},
+            true,
+        );
+        let client = Client::builder().no_proxy().build().unwrap();
+        let mut service = CloudMatchService::new(client);
+        service.set_test_control_base(base);
+        service
+            .claim(&json!({"sessionId":"A"}), &native_settings, &auth, "device")
+            .unwrap();
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(requests[0].starts_with("GET "));
+        assert!(requests[1].starts_with("PUT "));
+        assert_browser_identity(&requests[0], false);
+        assert_browser_identity(&requests[1], true);
     }
 }
