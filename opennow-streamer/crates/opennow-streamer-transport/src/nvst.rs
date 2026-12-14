@@ -27,6 +27,7 @@ use socket2::{Domain, Protocol, Socket, Type};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
+use super::nvst_audio_jitter::{AudioJitterBuffer, AudioPacket};
 use super::nvst_microphone::{MICROPHONE_QUEUE_CAPACITY, MicrophoneQueue};
 use super::nvst_network::is_vpn_interface;
 use str0m::channel::ChannelId;
@@ -6611,6 +6612,10 @@ fn run_nvst_webrtc_bundle(
     let mut upstream_allowed = upstream_ready.is_none();
     let mut pending_input_version = None;
     let mut audio_receiver = NvstAudioReceiver::default();
+    let mut audio_jitter = audio_track
+        .as_ref()
+        .map(|track| AudioJitterBuffer::new(track.clock_rate_hz));
+    let mut last_audio_jitter_log = Instant::now();
     let mut reported_port_unreachable = false;
     'bundle: loop {
         let now = Instant::now();
@@ -7262,37 +7267,21 @@ fn run_nvst_webrtc_bundle(
                         });
                         if is_audio {
                             audio_streams.authenticated(&mut rtc, *packet.header.ssrc);
-                            let audio = audio_track.as_ref().expect("audio track checked above");
                             let received_at_us = packet
                                 .timestamp
                                 .saturating_duration_since(transport_origin)
                                 .as_micros()
                                 .try_into()
                                 .unwrap_or(u64::MAX);
-                            let frames = match audio_receiver.depacketize(
-                                audio,
-                                &packet.header,
-                                packet.payload,
-                                received_at_us,
-                            ) {
-                                Ok(frames) => frames,
-                                Err(reason) => {
-                                    let _ = event_sender.send(NvstReceiveEvent::Dropped(reason));
-                                    continue;
-                                }
-                            };
-                            for frame in frames {
-                                match audio_receiver.deliver(&media_consumer, frame) {
-                                    Ok(()) | Err(TransportError::MediaConsumerBackpressured) => {}
-                                    Err(_) => {
-                                        let _ = event_sender.send(NvstReceiveEvent::Dropped(
-                                            NvstDropReason::MediaConsumerClosed,
-                                        ));
-                                        rtc.disconnect();
-                                        forward_optional(&event_sender, receiver.stop());
-                                        break 'bundle;
-                                    }
-                                }
+                            if let Some(jitter) = audio_jitter.as_mut() {
+                                jitter.push(
+                                    AudioPacket {
+                                        header: packet.header,
+                                        payload: packet.payload,
+                                        received_at_us,
+                                    },
+                                    Instant::now(),
+                                );
                             }
                         } else {
                             let received_at = Instant::now();
@@ -7329,6 +7318,48 @@ fn run_nvst_webrtc_bundle(
         };
 
         drop(microphone_queue);
+        if let (Some(jitter), Some(track)) = (audio_jitter.as_mut(), audio_track.as_ref()) {
+            while let Some(packet) = jitter.pop(Instant::now()) {
+                let frames = match audio_receiver.depacketize(
+                    track,
+                    &packet.header,
+                    packet.payload,
+                    packet.received_at_us,
+                ) {
+                    Ok(frames) => frames,
+                    Err(reason) => {
+                        let _ = event_sender.send(NvstReceiveEvent::Dropped(reason));
+                        continue;
+                    }
+                };
+                for frame in frames {
+                    match audio_receiver.deliver(&media_consumer, frame) {
+                        Ok(()) | Err(TransportError::MediaConsumerBackpressured) => {}
+                        Err(_) => {
+                            let _ = event_sender.send(NvstReceiveEvent::Dropped(
+                                NvstDropReason::MediaConsumerClosed,
+                            ));
+                            rtc.disconnect();
+                            forward_optional(&event_sender, receiver.stop());
+                            break 'bundle;
+                        }
+                    }
+                }
+            }
+            if last_audio_jitter_log.elapsed() >= Duration::from_secs(1) {
+                opennow_streamer_protocol::log::log_async(
+                    "INFO",
+                    "audio-jitter",
+                    &format!(
+                        "target_ms={} queued={} stats={:?}",
+                        jitter.target_ms(),
+                        jitter.len(),
+                        jitter.stats
+                    ),
+                );
+                last_audio_jitter_log = Instant::now();
+            }
+        }
         let wait = timeout
             .saturating_duration_since(Instant::now())
             .min(CONTROL_RECEIVE_POLL_INTERVAL);
