@@ -20,6 +20,9 @@ const PLC_CHUNK_TENTHS_MS: [usize; 6] = [600, 400, 200, 100, 50, 25];
 const SND_PCM_STREAM_PLAYBACK: c_int = 0;
 const SND_PCM_ACCESS_RW_INTERLEAVED: c_int = 3;
 const SND_PCM_FORMAT_FLOAT_LE: c_int = 14;
+// Nonblocking writes return EAGAIN instead of waiting for buffer space, so the
+// write loop can enforce AUDIO_WRITE_TIMEOUT and observe cancellation.
+const SND_PCM_NONBLOCK: c_int = 1;
 pub(crate) const AUDIO_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const PIPEWIRE_RESTART_INTERVAL: Duration = Duration::from_secs(5);
 const PIPEWIRE_LEAD_MS: usize = 40;
@@ -481,6 +484,8 @@ type SndPcmSetParams =
 type SndPcmWriteI = unsafe extern "C" fn(*mut c_void, *const c_void, libc::c_ulong) -> libc::c_long;
 type SndPcmRecover = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> c_int;
 type SndPcmDrop = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SndPcmResume = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SndPcmPrepare = unsafe extern "C" fn(*mut c_void) -> c_int;
 type SndPcmClose = unsafe extern "C" fn(*mut c_void) -> c_int;
 type SndStrError = unsafe extern "C" fn(c_int) -> *const c_char;
 
@@ -491,6 +496,8 @@ struct AlsaSink {
     handle: NonNull<c_void>,
     writei: SndPcmWriteI,
     recover: SndPcmRecover,
+    resume: SndPcmResume,
+    prepare: SndPcmPrepare,
     drop_pcm: SndPcmDrop,
     close: SndPcmClose,
     strerror: SndStrError,
@@ -518,6 +525,8 @@ impl AlsaSink {
             let set_params: SndPcmSetParams = *load_symbol(&library, b"snd_pcm_set_params\0")?;
             let writei: SndPcmWriteI = *load_symbol(&library, b"snd_pcm_writei\0")?;
             let recover: SndPcmRecover = *load_symbol(&library, b"snd_pcm_recover\0")?;
+            let resume: SndPcmResume = *load_symbol(&library, b"snd_pcm_resume\0")?;
+            let prepare: SndPcmPrepare = *load_symbol(&library, b"snd_pcm_prepare\0")?;
             let drop_pcm: SndPcmDrop = *load_symbol(&library, b"snd_pcm_drop\0")?;
             let close: SndPcmClose = *load_symbol(&library, b"snd_pcm_close\0")?;
             let strerror: SndStrError = *load_symbol(&library, b"snd_strerror\0")?;
@@ -529,7 +538,7 @@ impl AlsaSink {
                 &mut raw,
                 name.as_ptr(),
                 SND_PCM_STREAM_PLAYBACK,
-                0,
+                SND_PCM_NONBLOCK,
             );
             if status < 0 {
                 return Err(Error::unavailable(
@@ -569,6 +578,8 @@ impl AlsaSink {
                 handle,
                 writei,
                 recover,
+                resume,
+                prepare,
                 drop_pcm,
                 close,
                 strerror,
@@ -616,10 +627,8 @@ impl AudioSink for AlsaSink {
                     continue;
                 }
                 if written as c_int == -libc::ESTRPIPE {
-                    return Err(Error::DeviceLost {
-                        subsystem: Subsystem::Alsa,
-                        reason: "PCM output was suspended".to_owned(),
-                    });
+                    self.resume_suspended(deadline, cancelled)?;
+                    continue;
                 }
                 let recovered =
                     unsafe { (self.recover)(self.handle.as_ptr(), written as c_int, 1) };
@@ -637,6 +646,38 @@ impl AudioSink for AlsaSink {
             offset += written as usize * self.channels;
         }
         Ok(AudioWriteStatus::Accepted)
+    }
+}
+
+impl AlsaSink {
+    /// Resumes a suspended PCM within the write deadline. `snd_pcm_recover`
+    /// would wait for the resume without a bound. A PCM that cannot resume is
+    /// prepared again. A PCM that stays suspended is reported as stalled, so
+    /// the session's bounded reopen handles it.
+    fn resume_suspended(&mut self, deadline: Instant, cancelled: &dyn Fn() -> bool) -> Result<()> {
+        loop {
+            let status = unsafe { (self.resume)(self.handle.as_ptr()) };
+            if status == -libc::EAGAIN {
+                if cancelled() {
+                    return Err(Error::QueueClosed);
+                }
+                if Instant::now() >= deadline {
+                    return Err(Error::OutputStalled {
+                        subsystem: Subsystem::Alsa,
+                        reason: "PCM output stayed suspended for 250 ms",
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                continue;
+            }
+            if status < 0 && unsafe { (self.prepare)(self.handle.as_ptr()) } < 0 {
+                return Err(Error::OutputStalled {
+                    subsystem: Subsystem::Alsa,
+                    reason: "suspended PCM output could not be prepared",
+                });
+            }
+            return Ok(());
+        }
     }
 }
 
@@ -1027,8 +1068,12 @@ mod tests {
 
     #[test]
     fn alsa_backpressure_and_suspend_do_not_pin_the_audio_worker() {
-        static RECOVER_CALLS: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        static RECOVER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static RESUME_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static PREPARE_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static WRITE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
         unsafe extern "C" fn blocked(
             _: *mut c_void,
@@ -1046,9 +1091,41 @@ mod tests {
             -libc::ESTRPIPE as libc::c_long
         }
 
+        unsafe extern "C" fn suspended_once(
+            _: *mut c_void,
+            _: *const c_void,
+            frames: libc::c_ulong,
+        ) -> libc::c_long {
+            if WRITE_CALLS.fetch_add(1, Relaxed) == 0 {
+                -libc::ESTRPIPE as libc::c_long
+            } else {
+                frames as libc::c_long
+            }
+        }
+
         unsafe extern "C" fn recover(_: *mut c_void, _: c_int, _: c_int) -> c_int {
-            RECOVER_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            RECOVER_CALLS.fetch_add(1, Relaxed);
             0
+        }
+
+        unsafe extern "C" fn resume_pending(_: *mut c_void) -> c_int {
+            RESUME_CALLS.fetch_add(1, Relaxed);
+            -libc::EAGAIN
+        }
+
+        unsafe extern "C" fn resume_unsupported(_: *mut c_void) -> c_int {
+            RESUME_CALLS.fetch_add(1, Relaxed);
+            -libc::ENOSYS
+        }
+
+        unsafe extern "C" fn resumed(_: *mut c_void) -> c_int {
+            RESUME_CALLS.fetch_add(1, Relaxed);
+            0
+        }
+
+        unsafe extern "C" fn prepare_fails(_: *mut c_void) -> c_int {
+            PREPARE_CALLS.fetch_add(1, Relaxed);
+            -libc::EIO
         }
 
         let mut sink = AlsaSink::open(&AudioConfig {
@@ -1057,34 +1134,46 @@ mod tests {
         })
         .expect("ALSA null output");
         sink.recover = recover;
-        for (writei, stalls) in [
-            (blocked as SndPcmWriteI, true),
-            (suspended as SndPcmWriteI, false),
+        sink.prepare = prepare_fails;
+        // A full buffer and a PCM that stays suspended both stall within the
+        // write deadline instead of pinning the worker, and so does a PCM
+        // that can neither resume nor be prepared again.
+        for (writei, resume) in [
+            (blocked as SndPcmWriteI, resumed as SndPcmResume),
+            (suspended as SndPcmWriteI, resume_pending as SndPcmResume),
+            (
+                suspended as SndPcmWriteI,
+                resume_unsupported as SndPcmResume,
+            ),
         ] {
             sink.writei = writei;
+            sink.resume = resume;
             let start = Instant::now();
             let result = sink.write(&[0.0; 960], &|| start.elapsed() >= Duration::from_secs(1));
             assert!(
                 matches!(
-                    (stalls, &result),
-                    (
-                        true,
-                        Err(Error::OutputStalled {
-                            subsystem: Subsystem::Alsa,
-                            ..
-                        })
-                    ) | (
-                        false,
-                        Err(Error::DeviceLost {
-                            subsystem: Subsystem::Alsa,
-                            ..
-                        })
-                    )
+                    result,
+                    Err(Error::OutputStalled {
+                        subsystem: Subsystem::Alsa,
+                        ..
+                    })
                 ),
                 "{result:?}"
             );
+            assert!(start.elapsed() < Duration::from_secs(1));
         }
-        assert_eq!(RECOVER_CALLS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(PREPARE_CALLS.load(Relaxed), 1);
+
+        // A suspension the PCM resumes from keeps playing.
+        RESUME_CALLS.store(0, Relaxed);
+        sink.writei = suspended_once;
+        sink.resume = resumed;
+        assert_eq!(
+            sink.write(&[0.0; 960], &|| false).unwrap(),
+            AudioWriteStatus::Accepted
+        );
+        assert_eq!(RESUME_CALLS.load(Relaxed), 1);
+        assert_eq!(RECOVER_CALLS.load(Relaxed), 0);
     }
 
     #[test]
