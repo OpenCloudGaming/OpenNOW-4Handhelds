@@ -205,7 +205,9 @@ pub struct LinuxSession {
     audio_unavailable: Arc<AtomicBool>,
     events: EventQueue,
     video_generation: AtomicU64,
-    video_needs_keyframe: AtomicBool,
+    /// Shared with the video worker, which sets it when it drops a stale
+    /// backlog, so submission rejects undecodable deltas until a keyframe.
+    video_needs_keyframe: Arc<AtomicBool>,
     paused: AtomicBool,
     video_submit: Mutex<()>,
     decode_timings: DecodeTimingProbe,
@@ -236,8 +238,10 @@ impl LinuxSession {
         let events = Arc::new(BoundedQueue::with_output_notification(64, ready));
         let (startup_tx, startup_rx) = mpsc::sync_channel(1);
         let decode_timings = DecodeTimingProbe::default();
+        let video_needs_keyframe = Arc::new(AtomicBool::new(false));
         let video_worker = {
             let config = config.clone();
+            let needs_keyframe = Arc::clone(&video_needs_keyframe);
             let state = Arc::clone(&state);
             let commands = Arc::clone(&video_commands);
             let decoded = Arc::clone(&decoded_frames);
@@ -253,6 +257,7 @@ impl LinuxSession {
                         decoded,
                         events,
                         decode_timings,
+                        needs_keyframe,
                         startup_tx,
                     )
                 })
@@ -341,7 +346,7 @@ impl LinuxSession {
             audio_unavailable,
             events,
             video_generation: AtomicU64::new(0),
-            video_needs_keyframe: AtomicBool::new(false),
+            video_needs_keyframe,
             paused: AtomicBool::new(false),
             video_submit: Mutex::new(()),
             decode_timings,
@@ -624,6 +629,7 @@ fn run_video_worker(
     decoded: Arc<BoundedQueue<DecodedVideoFrame>>,
     events: EventQueue,
     decode_timings: DecodeTimingProbe,
+    submit_needs_keyframe: Arc<AtomicBool>,
     startup: mpsc::SyncSender<Result<DecoderBackend>>,
 ) {
     let (mut backend, mut decoder) = match open_preferred_decoder(&config, config.stream_format) {
@@ -795,6 +801,13 @@ fn run_video_worker(
                         );
                         if !backlog.recovery_queued {
                             need_keyframe = true;
+                            // Reject the deltas that follow at submission, as
+                            // a queue overflow does. They report as dropped,
+                            // so the caller keeps requesting a keyframe
+                            // instead of counting discarded frames as
+                            // progress. A keyframe submitted between the drop
+                            // and this store costs one more keyframe wait.
+                            submit_needs_keyframe.store(true, Ordering::Release);
                             emit(&events, BackendEvent::NeedKeyframe);
                         }
                     }
