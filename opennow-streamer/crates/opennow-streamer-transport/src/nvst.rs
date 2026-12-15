@@ -274,9 +274,9 @@ const GS_SHORT_FRAME_HEADER_BYTES: usize = 8;
 // GFN's current cloud NVST protocol uses a compact extended frame header. It
 // is not the 44-byte extended header used by current consumer GameStream.
 const GFN_EXTENDED_FRAME_HEADER_BYTES: usize = 20;
-const GFN_RED_PAYLOAD_TYPE: u8 = 63;
+pub(crate) const GFN_RED_PAYLOAD_TYPE: u8 = 63;
 const GFN_OPUS_PAYLOAD_TYPE: u8 = 111;
-const MAX_REDUNDANT_AUDIO_BLOCKS: usize = 8;
+pub(crate) const MAX_REDUNDANT_AUDIO_BLOCKS: usize = 8;
 const MAX_OPUS_PACKET_BYTES: usize = 1_275;
 
 fn diagnostic_hex(bytes: &[u8], limit: usize) -> String {

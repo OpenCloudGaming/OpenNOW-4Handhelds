@@ -4,6 +4,8 @@ use std::time::{Duration, Instant};
 
 use str0m::rtp::RtpHeader;
 
+use super::nvst::{GFN_RED_PAYLOAD_TYPE, MAX_REDUNDANT_AUDIO_BLOCKS};
+
 const INITIAL_TARGET_MS: u64 = 45;
 const MAX_TARGET_MS: u64 = 200;
 const UNDERFLOW_INCREASE_MS: u64 = 20;
@@ -203,13 +205,53 @@ impl AudioJitterBuffer {
 
     pub fn pop(&mut self, now: Instant) -> Option<AudioPacket> {
         let packet = self.packets.front()?;
-        if now < self.deadline(packet.header.timestamp) {
+        let due = self.deadline(
+            self.red_recovery_timestamp(packet)
+                .unwrap_or(packet.header.timestamp),
+        );
+        if now < due {
             return None;
         }
         let packet = self.packets.pop_front()?;
         self.last_played = Some((packet.header.timestamp, packet.header.sequence_number));
         Some(packet)
     }
+
+    /// Timestamp of the oldest lost packet that `next` recovers from its RED
+    /// redundancy. The receiver unpacks the recovered copies only when `next`
+    /// is released, so releasing `next` at that packet's deadline keeps the
+    /// recovered audio on its own schedule instead of one packet late.
+    fn red_recovery_timestamp(&self, next: &AudioPacket) -> Option<u32> {
+        if *next.header.payload_type != GFN_RED_PAYLOAD_TYPE {
+            return None;
+        }
+        let (_, played_sequence) = self.last_played?;
+        let missing = next.header.sequence_number.wrapping_sub(played_sequence);
+        if !(2..0x8000).contains(&missing) {
+            return None;
+        }
+        let offsets = red_timestamp_offsets(&next.payload)?;
+        // Mirrors the receiver: the newest `missing` blocks are recovered.
+        let recovered = usize::from(missing - 1).min(offsets.len());
+        let oldest = *offsets.get(offsets.len().checked_sub(recovered)?)?;
+        Some(next.header.timestamp.wrapping_sub(u32::from(oldest)))
+    }
+}
+
+/// Timestamp offsets of the redundant blocks in a RED payload (RFC 2198),
+/// oldest first. `None` when the header chain is malformed.
+fn red_timestamp_offsets(payload: &[u8]) -> Option<Vec<u16>> {
+    let mut offsets = Vec::new();
+    let mut header = 0;
+    while *payload.get(header)? & 0x80 != 0 {
+        if offsets.len() == MAX_REDUNDANT_AUDIO_BLOCKS {
+            return None;
+        }
+        let bytes = payload.get(header + 1..header + 3)?;
+        offsets.push((u16::from(bytes[0]) << 6) | (u16::from(bytes[1]) >> 2));
+        header += 4;
+    }
+    Some(offsets)
 }
 
 #[cfg(test)]
@@ -310,6 +352,75 @@ mod tests {
         );
         assert_eq!(buffer.stats.source_resets, 2);
         assert_eq!(buffer.len(), 1);
+    }
+
+    /// A RED carrier with redundant blocks at the given timestamp offsets.
+    fn red_packet(sequence: u16, timestamp: u32, offsets: &[u16]) -> AudioPacket {
+        let mut payload = Vec::new();
+        for offset in offsets {
+            payload.extend([
+                0x80 | 111,
+                (offset >> 6) as u8,
+                ((offset & 0x3f) << 2) as u8,
+                1,
+            ]);
+        }
+        payload.push(111);
+        payload.extend(std::iter::repeat_n(0xaa, offsets.len() + 1));
+        let mut packet = packet(sequence, timestamp);
+        packet.header.payload_type = GFN_RED_PAYLOAD_TYPE.into();
+        packet.payload = Arc::from(payload);
+        packet
+    }
+
+    #[test]
+    fn red_carrier_is_released_when_the_packet_it_recovers_is_due() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        buffer.push(packet(10, 2400), origin);
+        buffer.push(red_packet(12, 2880, &[480, 240]), origin);
+        buffer.push(red_packet(15, 3600, &[480, 240]), origin);
+        assert_eq!(
+            buffer
+                .pop(origin + Duration::from_millis(45))
+                .unwrap()
+                .header
+                .sequence_number,
+            10
+        );
+        // Packet 11 (timestamp 2640) is lost and packet 12 carries its copy,
+        // so packet 12 is released when packet 11 is due, not 5 ms later.
+        assert!(buffer.pop(origin + Duration::from_millis(49)).is_none());
+        assert_eq!(
+            buffer
+                .pop(origin + Duration::from_millis(50))
+                .unwrap()
+                .header
+                .sequence_number,
+            12
+        );
+        // Packets 13 and 14 are lost. Packet 15 carries both, so it is due with
+        // packet 13 (timestamp 3120), 10 ms before its own deadline.
+        assert!(buffer.pop(origin + Duration::from_millis(59)).is_none());
+        assert_eq!(
+            buffer
+                .pop(origin + Duration::from_millis(60))
+                .unwrap()
+                .header
+                .sequence_number,
+            15
+        );
+    }
+
+    #[test]
+    fn plain_packet_after_a_loss_keeps_its_own_deadline() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        buffer.push(packet(10, 2400), origin);
+        buffer.push(packet(12, 2880), origin);
+        buffer.pop(origin + Duration::from_millis(45)).unwrap();
+        assert!(buffer.pop(origin + Duration::from_millis(54)).is_none());
+        assert!(buffer.pop(origin + Duration::from_millis(55)).is_some());
     }
 
     #[test]
