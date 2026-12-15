@@ -448,3 +448,42 @@ fn a_new_source_starts_a_discontinuous_sequence_baseline() {
         assert_eq!(frames[0].ssrc, Some(43));
     }
 }
+
+#[test]
+fn jitter_reorders_before_red_loss_recovery_without_replaying_originals() {
+    let origin = Instant::now();
+    let mut jitter = AudioJitterBuffer::new(48_000);
+    let mut receiver = NvstAudioReceiver::default();
+    for sequence in [10, 12, 11] {
+        jitter.push(
+            AudioPacket {
+                header: header(sequence),
+                payload: Arc::from([sequence as u8]),
+                received_at_us: 1234,
+            },
+            origin,
+        );
+    }
+    let mut frames = Vec::new();
+    while let Some(packet) = jitter.pop(origin + Duration::from_millis(100)) {
+        frames.extend(
+            receiver
+                .depacketize(&track(), &packet.header, packet.payload, packet.received_at_us)
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        frames.iter().map(|frame| frame.rtp_timestamp).collect::<Vec<_>>(),
+        [2400, 2640, 2880]
+    );
+    assert!(frames.iter().all(|frame| frame.contiguous));
+    jitter.push(
+        AudioPacket {
+            header: header(11),
+            payload: Arc::from([11]),
+            received_at_us: 1234,
+        },
+        origin,
+    );
+    assert!(jitter.pop(origin + Duration::from_millis(100)).is_none());
+}
