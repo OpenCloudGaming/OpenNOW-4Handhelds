@@ -9,6 +9,10 @@ const MAX_TARGET_MS: u64 = 200;
 const UNDERFLOW_INCREASE_MS: u64 = 20;
 const MAX_PACKETS: usize = 80;
 const MAX_PAYLOAD_BYTES: usize = 9 * 1275 + 33;
+/// Sources that a newer SSRC replaced. Their late packets are ignored.
+const RETIRED_SOURCES: usize = 4;
+/// A retired source may take over again once the current one is this quiet.
+const SOURCE_IDLE: Duration = Duration::from_secs(1);
 
 pub(crate) struct AudioPacket {
     pub header: RtpHeader,
@@ -34,6 +38,8 @@ pub(crate) struct AudioJitterBuffer {
     last_played: Option<(u32, u16)>,
     target_ms: u64,
     late_burst: bool,
+    retired_sources: VecDeque<u32>,
+    last_source_packet: Option<Instant>,
     pub stats: AudioJitterStats,
 }
 
@@ -47,6 +53,8 @@ impl AudioJitterBuffer {
             last_played: None,
             target_ms: INITIAL_TARGET_MS,
             late_burst: false,
+            retired_sources: VecDeque::with_capacity(RETIRED_SOURCES),
+            last_source_packet: None,
             stats: AudioJitterStats::default(),
         }
     }
@@ -81,8 +89,22 @@ impl AudioJitterBuffer {
         let ssrc = *packet.header.ssrc;
         let timestamp = packet.header.timestamp;
         if self.anchor.is_none_or(|(source, _, _)| source != ssrc) {
-            if self.anchor.is_some() {
+            // A late packet from a source the current one replaced must not
+            // discard the current source's audio or its adaptive target.
+            let current_active = self
+                .last_source_packet
+                .is_some_and(|last| now.saturating_duration_since(last) < SOURCE_IDLE);
+            if current_active && self.retired_sources.contains(&ssrc) {
+                self.stats.stale += 1;
+                return;
+            }
+            if let Some((previous, _, _)) = self.anchor {
                 self.stats.source_resets += 1;
+                self.retired_sources.retain(|&retired| retired != ssrc);
+                if self.retired_sources.len() == RETIRED_SOURCES {
+                    self.retired_sources.pop_front();
+                }
+                self.retired_sources.push_back(previous);
             }
             self.packets.clear();
             self.last_played = None;
@@ -90,6 +112,7 @@ impl AudioJitterBuffer {
             self.target_ms = INITIAL_TARGET_MS;
             self.late_burst = false;
         }
+        self.last_source_packet = Some(now);
         if self
             .last_played
             .is_some_and(|(played_timestamp, sequence)| {
@@ -257,6 +280,36 @@ mod tests {
                 .ssrc,
             43
         );
+    }
+
+    #[test]
+    fn late_packet_from_a_superseded_source_keeps_the_current_audio() {
+        let origin = Instant::now();
+        let mut buffer = AudioJitterBuffer::new(48_000);
+        buffer.push(packet(1, 0), origin);
+        let source = |sequence, timestamp, ssrc: u32| {
+            let mut packet = packet(sequence, timestamp);
+            packet.header.ssrc = ssrc.into();
+            packet
+        };
+        buffer.push(source(100, 9_600, 43), origin + Duration::from_millis(5));
+        buffer.push(source(101, 9_840, 43), origin + Duration::from_millis(10));
+        assert_eq!(buffer.stats.source_resets, 1);
+        buffer.target_ms = 85;
+
+        buffer.push(packet(2, 240), origin + Duration::from_millis(12));
+        assert_eq!(buffer.stats.source_resets, 1);
+        assert_eq!(buffer.stats.stale, 1);
+        assert_eq!(buffer.len(), 2);
+        assert_eq!(buffer.target_ms(), 85);
+
+        // Once the current source is idle, the retired one may take over again.
+        buffer.push(
+            packet(3, 480),
+            origin + Duration::from_millis(10) + SOURCE_IDLE,
+        );
+        assert_eq!(buffer.stats.source_resets, 2);
+        assert_eq!(buffer.len(), 1);
     }
 
     #[test]
