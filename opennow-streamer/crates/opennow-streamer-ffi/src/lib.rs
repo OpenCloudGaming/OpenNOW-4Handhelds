@@ -853,6 +853,19 @@ pub unsafe extern "C" fn opennow_streamer_set_gl_proc(
     }
 }
 
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+/// Interposes Allwinner `libcedarc`'s `SemTimedWait` polling loop when a CedarX
+/// decoder is active; forwards directly to standard `sem_wait`/`sem_timedwait`
+/// otherwise.
+///
+/// # Safety
+///
+/// `sem` must be either null or a valid `sem_t*` passed by `libcedarc`.
+pub unsafe extern "C" fn SemTimedWait(sem: *mut c_void, time_ms: i64) -> i32 {
+    unsafe { opennow_streamer_platform::cedarc_sem_timed_wait(sem, time_ms) }
+}
+
 #[unsafe(no_mangle)]
 /// Creates one engine handle owned by the caller.
 ///

@@ -99,6 +99,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--no-bundled-licenses", action="store_true")
     args = parser.parse_args()
     root = args.root.resolve()
     output = args.out.resolve()
@@ -139,12 +140,13 @@ def main() -> int:
             )
         index.append(f"{package['name']} {package['version']} {license_name}")
 
-    bundled = root / "third_party" / "licenses"
-    if bundled.is_dir():
-        for entry in sorted(bundled.iterdir()):
-            if entry.is_dir():
-                copy_tree(entry, output / entry.name)
-                index.append(f"{entry.name} bundled see {entry.name}/")
+    if not args.no_bundled_licenses:
+        bundled = root / "third_party" / "licenses"
+        if bundled.is_dir():
+            for entry in sorted(bundled.iterdir()):
+                if entry.is_dir():
+                    copy_tree(entry, output / entry.name)
+                    index.append(f"{entry.name} bundled see {entry.name}/")
 
     (output / "INDEX.txt").write_text(
         "Libraries linked into this port and the license each one declares.\n\n"

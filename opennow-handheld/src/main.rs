@@ -339,14 +339,17 @@ fn record(status: &mut Status, input: String) {
 struct Options {
     limit: Option<Duration>,
     windowed: bool,
+    window_size: (i32, i32),
 }
 
 /// `--seconds N` quits after N seconds. Handhelds default to fullscreen and
-/// desktops to a 960×720 window; `--fullscreen` and `--window` override that.
+/// desktops to a 1280×720 window; `--fullscreen`, `--window`, and `--size WxH`
+/// override that.
 fn parse_options() -> Options {
     let mut options = Options {
         limit: None,
         windowed: !cfg!(target_os = "linux"),
+        window_size: (1280, 720),
     };
     let mut arguments = std::env::args().skip(1);
     while let Some(argument) = arguments.next() {
@@ -356,6 +359,17 @@ fn parse_options() -> Options {
                     .next()
                     .and_then(|value| value.parse().ok())
                     .map(Duration::from_secs);
+            }
+            "--size" => {
+                if let Some((width, height)) = arguments
+                    .next()
+                    .as_deref()
+                    .and_then(|value| value.split_once('x'))
+                    .and_then(|(w, h)| Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
+                    .filter(|(w, h)| *w >= 320 && *h >= 240)
+                {
+                    options.window_size = (width, height);
+                }
             }
             "--window" => options.windowed = true,
             "--fullscreen" => options.windowed = false,
@@ -371,7 +385,10 @@ fn run() -> Result<(), String> {
     sdl.init()?;
     let driver = sdl.video_driver();
     eprintln!("video driver: {driver}");
-    let mut window = sdl.create_gl_window(c"OpenNOW", options.windowed.then_some((960, 720)))?;
+    let mut window = sdl.create_gl_window(
+        c"OpenNOW",
+        options.windowed.then_some(options.window_size),
+    )?;
     theme::set_canvas_for_display(window.width, window.height);
     let gl = Gl::load(|name| sdl.gl_proc(name))?;
     let renderer = gl.string(gl::RENDERER);
@@ -382,7 +399,7 @@ fn run() -> Result<(), String> {
         gl.string(gl::VERSION)
     );
     let mut painter = Painter::new(gl)?;
-    let mut app = App::new();
+    let mut app = App::new((window.width.max(0) as u32, window.height.max(0) as u32));
     let mut vsync = sdl.set_vsync(app.vsync_enabled());
     eprintln!("vsync: {}", if app.vsync_enabled() { "on" } else { "off" });
 

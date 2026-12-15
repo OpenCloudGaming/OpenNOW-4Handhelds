@@ -307,7 +307,7 @@ fn data_dir() -> PathBuf {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(display: (u32, u32)) -> Self {
         let mut app = Self {
             core: None,
             pending: HashMap::new(),
@@ -397,7 +397,7 @@ impl App {
             login_providers: Vec::new(),
             login_provider_index: 0,
             next_poll: None,
-            profile: settings::load(),
+            profile: settings::load(display),
             settings_index: 0,
             playtime: None,
             session_limit_secs: None,
@@ -753,7 +753,8 @@ impl App {
             return;
         }
         self.note_activity();
-        if button == 16 {
+        let is_menu_button = (!raw_joystick && button == 5) || (raw_joystick && button == 16);
+        if is_menu_button {
             if pressed {
                 self.fn_button = true;
                 if self.mouse_mode {
@@ -3154,7 +3155,7 @@ impl App {
                     );
                     theme::draw_centered_footer_cycle(
                         painter,
-                        "FN or Select + X opens the session overlay menu",
+                        "FN / Menu or Select + X opens the session overlay menu",
                         "Frame drops and hitches? Lower the FPS and bit rate",
                         self.session_wait_started
                             .map(|started| started.elapsed().as_secs_f32())
