@@ -684,6 +684,7 @@ impl AlsaSink {
 /// Default speakers for the bundled software decoder. ALSA first, then PipeWire.
 pub struct Speaker {
     sink: Box<dyn AudioSink + Send>,
+    samples_per_second: usize,
 }
 
 impl Speaker {
@@ -694,12 +695,38 @@ impl Speaker {
         };
         Ok(Self {
             sink: open_audio_sink(&config)?,
+            samples_per_second: config.sample_rate as usize * config.channels as usize,
         })
     }
 
+    /// Writes one chunk. The caller pulls its next chunk right away, so the
+    /// sink's pace is the playback pace. A trimmed chunk is waited out in real
+    /// time; returning at once would discard audio in a tight loop until the
+    /// PipeWire pipe drained.
     pub fn write(&mut self, pcm: &[f32], cancelled: &dyn Fn() -> bool) -> Result<()> {
-        self.sink.write(pcm, cancelled).map(|_| ())
+        if self.sink.write(pcm, cancelled)? == AudioWriteStatus::Trimmed {
+            wait_out(
+                Duration::from_micros(
+                    (pcm.len() as u64 * 1_000_000) / self.samples_per_second.max(1) as u64,
+                ),
+                cancelled,
+            )?;
+        }
+        Ok(())
     }
+}
+
+fn wait_out(mut remaining: Duration, cancelled: &dyn Fn() -> bool) -> Result<()> {
+    const STEP: Duration = Duration::from_millis(5);
+    while !remaining.is_zero() {
+        if cancelled() {
+            return Err(Error::QueueClosed);
+        }
+        let step = remaining.min(STEP);
+        std::thread::sleep(step);
+        remaining -= step;
+    }
+    Ok(())
 }
 
 impl Drop for AlsaSink {
@@ -1018,6 +1045,38 @@ fn find_in_path(executable: &str) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use opus::{Application, Channels, Encoder as OpusEncoder};
+
+    struct TrimmingSink;
+
+    impl AudioSink for TrimmingSink {
+        fn backend(&self) -> AudioBackend {
+            AudioBackend::PipeWire
+        }
+
+        fn write(&mut self, _: &[f32], _: &dyn Fn() -> bool) -> Result<AudioWriteStatus> {
+            Ok(AudioWriteStatus::Trimmed)
+        }
+    }
+
+    #[test]
+    fn speaker_waits_out_trimmed_chunks_in_real_time() {
+        let mut speaker = Speaker {
+            sink: Box::new(TrimmingSink),
+            samples_per_second: 96_000,
+        };
+        // 20 ms of 48 kHz stereo.
+        let pcm = vec![0.0; 1920];
+        let started = Instant::now();
+        speaker.write(&pcm, &|| false).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(20));
+
+        let started = Instant::now();
+        assert!(matches!(
+            speaker.write(&pcm, &|| true),
+            Err(Error::QueueClosed)
+        ));
+        assert!(started.elapsed() < Duration::from_millis(20));
+    }
 
     fn pipewire_test_command(script: &str) -> Command {
         let mut command = Command::new("/bin/sh");
